@@ -158,5 +158,7 @@ jobs:
         if: always()
         run: |
           grep -qE '[0-9]{8,10}:[A-Za-z0-9_-]{35}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
-          grep -qE 'gsk_[A-Za-z0-9]{20,}|nvapi-[A-Za-z0-9_-]{20,}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
+          grep -qE 'gsk_[A-Za-z0-9_-]{20,}|nvapi-[A-Za-z0-9_-]{20,}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
+          grep -qE 'eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: eyJ... (JWT/Turso)"; exit 1; }
+          grep -qE 'AIza[A-Za-z0-9_-]{20,}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: AIza (Google)"; exit 1; }
           echo "no key in output"

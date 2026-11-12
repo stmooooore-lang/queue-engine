@@ -261,7 +261,10 @@ jobs:
       - name: no key may leave in an artifact
         if: always()
         run: |
-          grep -q 'nvapi-' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
+          grep -q 'nvapi-' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: nvapi- (NVIDIA)"; exit 1; }
+          grep -qE 'gsk_[A-Za-z0-9_-]{20,}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: gsk_ (Groq)"; exit 1; }
+          grep -q 'eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: eyJ... (JWT/Turso)"; exit 1; }
+          grep -qE 'AIza[A-Za-z0-9_-]{20,}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED: AIza (Google)"; exit 1; }
           grep -q 'hf_[A-Za-z0-9]' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
           grep -q 'BEGIN PRIVATE KEY\|"private_key"\|"private_key_id"' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
           grep -qE '[0-9]{8,10}:[A-Za-z0-9_-]{35}' agent-output.txt 2>/dev/null && { echo "KEY LEAKED"; exit 1; }
