@@ -1694,6 +1694,38 @@ async function run() {
   // turned into a silent zombie too, just by a different route.
   activeTaskIdForCrashGuard = taskId;
 
+  // --- [JOINT] tasks (2026-11-14, Local-Cloud Parity with queue.sh) ---
+  // A task the founder must take part in. The local queue (queue.sh) pauses
+  // one instead of running it; AGENTS.md (parent repo, 2026-11-03) makes the
+  // two contours agree on behaviour, so this is the same check with the same
+  // marker - one vocabulary, not two (STATUS-MODEL-ALIGNMENT).
+  //
+  // Why the marker exists at all: such a task used to be held OUTSIDE the
+  // queue in a "not for the queue" file, and then no report, no counter and
+  // no status column ever showed that it existed - nobody could tell "done"
+  // from "forgotten". In the queue it sits visible and paused.
+  //
+  // Placement is load-bearing: AFTER the claim (so the row is ours to pause,
+  // not another runner's) and BEFORE briefDeclarationGaps() - a design brief
+  // the founder must decide in person carries no MANIFEST and no
+  // [BRANCH:], and failing it MISSING-MANIFEST would be the gate proving a
+  // defect the task does not have.
+  if (hasJointMarker(task.text)) {
+    // 'ждёт_приёмки' is the contour's existing "waiting on a human decision"
+    // status (PUSH-AFTER-ACCEPTANCE, 2026-11-10). Reusing it instead of
+    // inventing a second waiting word keeps the dispatcher's behaviour
+    // honest: the row is not in DISPATCH_SELECT_SQL, so the pause costs
+    // nothing on every pass and nobody silently re-runs it.
+    await client.execute({
+      sql: 'UPDATE tasks SET status = ?, result = ? WHERE id = ?',
+      args: ['ждёт_приёмки', 'JOINT: задача требует участия основателя — решение принимает основатель, executor не запускается', taskId],
+    });
+    await notifyTelegram(task.creator_id, `Задача ${taskId} ждёт участия основателя (маркер [JOINT]). Вердикт — за основателем; исполнитель не запускается. Чтобы снять паузу: решить задачу с основателем, убрать [JOINT] из брифа и вернуть статус в 'ожидает'.`);
+    console.log(`[${new Date().toISOString()}] JOINT: task ${taskId} paused for founder participation - doWork skipped`);
+    return;
+  }
+
+
   // MANIFEST-PREFLIGHT, 2026-11-11: declarations first, work second. The check
   // sits here - AFTER the claim (so the row is ours to fail) and BEFORE triage
   // (so a defective brief costs a verdict write, not a triage call plus a full
@@ -5062,6 +5094,23 @@ const EXHAUSTED_PAYLOAD_FACT = CLAIM_TIME_PAYLOAD_FACT + "\nВСЕ провай�
 function hasNoTriageMarker(text) {
   return typeof text === "string" && text.includes("[NO-TRIAGE]");
 }
+
+// [JOINT], 2026-11-14: a task the founder must take part in. Same marker,
+// same meaning as the local queue's queue.sh (Local-Cloud Parity, AGENTS.md
+// 2026-11-03) - one vocabulary for both contours, not two.
+// The marker must sit in a HEADING inside the first lines. Caught by this
+// function's own first unit test (2026-11-14): a plain substring search
+// paused an ordinary brief that merely *discussed* the [JOINT] mechanism in
+// its opening prose. A marker the executor decides to apply is exactly the
+// substitution-of-the-author's-decision the marker rules forbid, and a
+// marker found in prose is that mistake made by accident.
+function hasJointMarker(text) {
+  if (typeof text !== "string") return false;
+  return text.split("\n").slice(0, 5)
+    .some((line) => /^\s*#{1,6}\s/.test(line) && line.includes("[JOINT]"));
+}
+
+
 
 const TRIAGE_PROMPT = `Задача ниже написана как ОДНА единица работы для агента, но выглядит большой или упоминает несколько разных файлов/шагов. Оцени честно: это реально одна связная единица, или несколько независимых шагов, каждый из которых можно сделать и проверить отдельно?
 
