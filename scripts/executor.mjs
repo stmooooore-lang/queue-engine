@@ -1406,6 +1406,17 @@ async function blockDependentSiblings(task, client) {
     // task that is coming back, and its chain must keep waiting.
     const meta = parseTaskMetadata(task);
     const stillRetryable = task.status === 'провал' && isRetryableFailureTask({ status: task.status, metadata: task.metadata, blocked_reason: task.blocked_reason });
+    // B1 (founder's brief 2026-11-23, incident 193-202): a failure the HARNESS
+    // owns is not the task's own death and must not freeze its chain. An
+    // ARTIFACT-GUARD verdict, a MISSING-MANIFEST preflight refusal and an
+    // expired acceptance window all mean "no result was produced", not "this
+    // task cannot work" - cancelling the waiting tail on that basis destroyed
+    // the 194-199 chain. Such a row keeps its dependents in 'ожидает'.
+    const harnessOutcome = isHarnessSideFailure(task.result || task.message || "");
+    if (harnessOutcome) {
+      console.log(`[${new Date().toISOString()}] SIB_CASCADE: task ${task.id} failed on the harness side (${harnessOutcome}) - its sibling chain stays in 'ожидает', no cascade`);
+      return { parentId: null, resolved: [] };
+    }
     const terminal = task.status === 'провал_фатальный'
       || Boolean(task.blocked_reason)
       || (task.status === 'провал' && !stillRetryable);
@@ -1877,6 +1888,9 @@ async function run() {
         // metadata.pending_branch, same as the overdue-window path).
         const pendingRef = pendingBranchName(taskId);
         const preserved = await pushPendingBranch(taskId, WORKDIR);
+        // B3: the ref actually written may be the unique fallback, not the name
+        // declared above - metadata must name what the merge workflow can find.
+        const writtenRef = getLastPendingBranchRef() || pendingRef;
         const target = staged.preserveBranch || currentBranchNameSafe(WORKDIR);
         result.message = `ARTIFACT-GUARD: ${staged.reason}. Работа НЕ откатывалась: ${preserved ? `коммит сохранён в origin/${pendingRef} (${String(preserved).slice(0, 8)}, проверено на origin), целевая ветка ${target} не тронута; приёмка — как у просроченного окна (статус '${ACCEPT_OVERDUE_STATUS}', см. docs/DECISIONS.md, PENDING-BRANCH-MERGE). Файлы коммита: ${(staged.manifest || []).slice(0, 10).join(", ") || "(см. лог)"}` : `СОХРАНИТЬ НЕ УДАЛОСЬ: ${lastArtifactPushReason || "pending push did not complete"} - раннер эфемерный, коммит умирает вместе с прогоном`}. Agent's own report was: ${result.message}`;
         gateOutcome = { outcome: "preserved-violation", waitedMs: 0, reason: staged.reason };
@@ -1922,8 +1936,35 @@ async function run() {
         if (task.creator_id) {
           await notifyTelegram(task.creator_id, `Задача ${taskId} ждёт приёмки: коммит ${String(staged.stagedSha || "").slice(0, 8)} готов локально (${staged.branch}) и не отправлен. Ответьте «принята» или «отклонена» (до ${ACCEPTANCE_WINDOW_MINUTES} минут).`);
         }
-        const outcome = await waitForAcceptance(taskId, {});
+        // B2 (founder's brief 2026-11-23, incident 193-202): the pass NO LONGER
+        // waits for an acceptance decision. An in-pass timer parked the whole
+        // queue behind one row for up to an hour, and a window that expires is
+        // not a decision - it is silence. The run therefore records the waiting
+        // row and ends, and the next task starts on the next pass. The gate
+        // itself is untouched: the row already sits in ACCEPT_WAITING_STATUS
+        // and the dispatcher never collects that status (DISPATCH_SELECT_SQL),
+        // so a waiting decision does not eat the queue.
+        //
+        // The three branches below keep their meaning for whoever DOES decide
+        // in a batch (accepted -> push, rejected -> rollback, silence -> keep
+        // the row): no in-pass call produces those outcomes any more, and
+        // waitForAcceptance stays as the decision reader for that future step.
+        const outcome = {
+          outcome: "no-wait",
+          waitedMs: 0,
+          reason: `acceptance is decided in a batch, never by an in-pass timer: the row stays '${ACCEPT_WAITING_STATUS}' and this pass ends here`,
+        };
         gateOutcome = outcome;
+        console.log(`[${new Date().toISOString()}] acceptance-gate: task ${taskId} is now '${ACCEPT_WAITING_STATUS}' - commit ${String(staged.stagedSha || "").slice(0, 8)} on ${staged.branch} awaits a batch decision; no timer runs in this pass`);
+        if (task.creator_id) {
+          await notifyTelegram(task.creator_id, `Задача ${taskId} ждёт приёмки: коммит ${String(staged.stagedSha || "").slice(0, 8)} готов локально (${staged.branch}), не отправлен. Решение принимается пакетно - таймера в прогоне больше нет, очередь идёт дальше.`);
+        }
+        if (outcome.outcome === "no-wait") {
+          // Nothing to wait for, nothing to push, nothing to roll back: the
+          // row is parked in 'ждёт_приёмки' and this pass ends. Returning, not
+          // breaking a loop - the executor runs one task per workflow run.
+          return;
+        }
         if (outcome.outcome === ACCEPT_ACCEPTED_STATUS) {
           // Accepted: this is the only push in the pass, and it is verified.
           const landed = await pushAcceptedArtifacts(staged.branch, WORKDIR);
@@ -2316,9 +2357,17 @@ function mentionsNoArtifactMarker(text) {
 // caller names the real reason in the verdict instead of a generic one.
 let lastArtifactPushReason = "";
 
+// B3 (2026-11-23): the pending ref that was ACTUALLY written by the last
+// pushPendingBranch() call - the task's own `pending/task-<id>`, or the unique
+// `pending/task-<id>-<short sha>` when the first was already taken. Read this
+// AFTER the push, never the name built before it: metadata.pending_branch must
+// name the ref the merge workflow can find.
+let lastPendingBranchRef = "";
+
 // Exported as a function rather than the binding itself: a live `let` cannot
 // be re-exported by value, and a test must read the reason AFTER the call.
 function getLastArtifactPushReason() { return lastArtifactPushReason; }
+function getLastPendingBranchRef() { return lastPendingBranchRef; }
 
 // Literal newline as a named constant: this file once carried a source-escape
 // that a review could mistake for a real line break.
@@ -2766,6 +2815,10 @@ async function pushPendingBranch(taskId, dir) {
     lastArtifactPushReason = `refusing unsafe pending ref name ${JSON.stringify(ref)}`;
     return null;
   }
+  // B3 (2026-11-23): the ref the preservation ACTUALLY used. Starts as the
+  // task's own name; the catch below moves it to the unique ref when the named
+  // one is already taken. metadata.pending_branch must record the written one.
+  lastPendingBranchRef = ref;
   try {
     execSync(`git push origin HEAD:${JSON.stringify(ref)}`, { cwd: dir, stdio: "pipe" });
     const landed = commitReachedOrigin(ref, dir);
@@ -2777,7 +2830,40 @@ async function pushPendingBranch(taskId, dir) {
     console.log(`[${new Date().toISOString()}] pending: ${String(landed).slice(0, 8)} pushed to origin/${ref} and verified against the remote ref (the working branch was not touched)`);
     return landed;
   } catch (err) {
-    lastArtifactPushReason = `pending push failed: ${redactSecrets(err.message)}`;
+    const msg = redactSecrets(err.message);
+    // B3 (founder's brief 2026-11-23, incident 193-202): a non-fast-forward
+    // means somebody already wrote to this task's pending ref - a retried pass
+    // or an earlier preserved violation. The old behaviour was to give up and
+    // let the work die with the ephemeral runner. Force-push is forbidden: it
+    // would erase the earlier preservation. The work is therefore kept under a
+    // UNIQUE ref named after this task's own commit, and the recorded
+    // metadata points at the ref that was actually written.
+    if (/non-fast-forward|fetch first|rejected|already exists/i.test(msg)) {
+      try {
+        const sha = execSync("git rev-parse --short HEAD", { cwd: dir, stdio: "pipe" }).toString().trim();
+        const uniqueRef = `${ref}-${sha}`;
+        if (!/^pending\/task-[A-Za-z0-9_-]+$/.test(uniqueRef)) {
+          lastArtifactPushReason = `pending push refused: unsafe unique ref ${JSON.stringify(uniqueRef)}`;
+          console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
+          return null;
+        }
+        execSync(`git push origin HEAD:${JSON.stringify(uniqueRef)}`, { cwd: dir, stdio: "pipe" });
+        const uniqueLanded = commitReachedOrigin(uniqueRef, dir);
+        if (!uniqueLanded) {
+          lastArtifactPushReason = `commit not on GitHub: origin refs/heads/${uniqueRef} does not point at local HEAD after the push`;
+          console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
+          return null;
+        }
+        lastPendingBranchRef = uniqueRef;
+        console.log(`[${new Date().toISOString()}] pending: ${String(uniqueLanded).slice(0, 8)} pushed to origin/${uniqueRef} (the named ref ${ref} was already taken and was NOT overwritten) and verified against the remote ref`);
+        return uniqueLanded;
+      } catch (retryErr) {
+        lastArtifactPushReason = `pending push failed on the unique ref too: ${redactSecrets(retryErr.message)}`;
+        console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
+        return null;
+      }
+    }
+    lastArtifactPushReason = `pending push failed: ${msg}`;
     console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
     return null;
   }
@@ -3805,6 +3891,37 @@ function parseTaskMetadata(task) {
  * @param {object} task - a task row (metadata may be a JSON string)
  * @returns {boolean}
  */
+// B1 (2026-11-23, incident 193-202): a failure the HARNESS owns, not the task.
+// The words below are the ones this codebase itself writes into a result when
+// no result was produced: the artifact guard refused the run, the manifest
+// preflight refused it before the agent ever started, the acceptance gate could
+// not park the row, or the queue's own database/repo plumbing was unreachable.
+// A 401 is deliberately NOT here: "your key is bad" is the provider talking
+// about credentials, and the S14 cascade (task 155 -> 156/157) was built on it.
+// Returns the matched reason, or null when the failure looks like the task's own.
+// @param {string} message - the task result text
+// @returns {string|null}
+function isHarnessSideFailure(message) {
+  const text = String(message || "");
+  if (!text) return null;
+  const codes = [
+    ["ARTIFACT-GUARD", "artifact guard refused the run (no artifact)"],
+    ["MISSING-MANIFEST", "manifest preflight refused the run"],
+    ["MANIFEST-PREFLIGHT", "manifest preflight refused the run"],
+    ["BRANCH-NOT-DECLARED", "branch preflight refused the run"],
+    ["BRANCH-NOT-ON-ORIGIN", "checkout could not take the declared branch"],
+    ["ACCEPTANCE-GATE", "the acceptance gate itself failed"],
+    ["ACCEPTANCE-WINDOW", "acceptance window expired without a decision"],
+    ["acceptance window", "acceptance window expired without a decision"],
+    ["NO-TURSO-CREDENTIALS", "database credentials unavailable"],
+    ["park", "the row could not be parked before the gate"],
+  ];
+  for (const [needle, reason] of codes) {
+    if (text.includes(needle)) return reason;
+  }
+  return null;
+}
+
 function isRetryableFailureTask(task) {
   if (!task || task.status !== TASK_STATUSES.FAILED) return false;
   if (task.blocked_reason) return false;
