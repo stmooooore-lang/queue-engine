@@ -69,6 +69,36 @@ executed in, if it is not the default in the workflow.
    pending branch onto the target, or re-run the brief) — the script does not
    resolve conflicts on its own.
 
+### 4a. Amendment 2026-11-23 (founder's brief, incident 193–202)
+
+The three endings in section 4 are unchanged as OUTCOMES. What changed is how
+they are reached and two adjacent mechanisms. Recorded here because Spec-First:
+an architecture change without a spec update is not done.
+
+1. **No timer inside a pass.** `scripts/executor.mjs` no longer calls
+   `waitForAcceptance()` while a task runs. The row is parked in `ждёт_приёмки`,
+   the founder is notified, and the pass ends — the executor runs one task per
+   workflow run, so the next task starts on the next pass. A waiting decision no
+   longer eats the queue, and a window that expires can no longer be a silence
+   the machinery itself caused. `waitForAcceptance()` is kept as the decision
+   reader for the batch step; the batch step itself is separate work and does not
+   exist yet. Until it exists, a task parked in `ждёт_приёмки` keeps its local
+   commit on the runner (the same exposure the `pending/` push already solved for
+   the overdue path) — the batch step must preserve it the same way.
+2. **A harness-side failure is not the task's death.** `blockDependentSiblings()`
+   cascades only on a task's own terminal verdict. Results this codebase writes
+   when no result was produced (`ARTIFACT-GUARD`, `MISSING-MANIFEST`,
+   `MANIFEST-PREFLIGHT`, `BRANCH-NOT-DECLARED`, `BRANCH-NOT-ON-ORIGIN`,
+   `ACCEPTANCE-GATE`, an expired acceptance window, `NO-TURSO-CREDENTIALS`, an
+   unparkable row) leave the sibling chain in `ожидает`. A `401` still cascades:
+   the S14 case (task 155 → 156/157) was built on it.
+3. **The pending ref has a second name.** When `git push origin
+   HEAD:pending/task-<id>` is rejected as a non-fast-forward, force-push is
+   forbidden: the work is preserved under the unique ref
+   `pending/task-<id>-<short sha>`, and that is the name recorded in
+   `metadata.pending_branch`. `merge-pending.yml` selects on the metadata, so it
+   merges whichever ref was actually written.
+
 ## 5. How to request an adoption
 
 If you are reading this in another repo: **ask the founder to initiate the
