@@ -1344,50 +1344,50 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
 }
 
 /**
- * CLOUD-SIB-FATAL, 2026-11-05: when a triage-split subtask dies a terminal
- * death, its LATER SIBLINGS must die with it instead of waiting forever.
+ * When a triage-split subtask dies a terminal death, its LATER SIBLINGS are
+ * skipped - not cancelled, not removed, not re-ordered.
  *
- * The real defect (Plexus, S14): task 155 failed with AUTH 401 and was
- * recorded 'провал'. Tasks 156 and 157 are its SIB descendants
- * ([SIB 2/n parent:155], [SIB 3/n parent:155]). The order guard
- * (siblingOrderOk) only ever let a subtask through once its predecessor was
- * 'готова', so after 155 fell, 156 and 157 sat in 'ожидает' permanently:
- * the dispatcher kept re-dispatching them, the guard kept refusing them,
- * and nothing reconciled the chain. One failed auth error froze a whole
- * task tree with no record of why.
+ * History, because this function changed its mind twice and both answers are
+ * on record:
  *
- * Why 'отменена' and not a new 'заблокирована' value: the schema keeps
- * blocking on its own axis now (blocked_reason, see the status write
- * below), and 'заблокирована' is not a status value. 'отменена' is
- * terminal, so neither executor nor dispatcher will ever pick these tasks
- * up again (both SELECT only status 'ожидает'/'partial'), which is exactly
- * what "not hanging forever" needs. blocked_reason is set as well so the
- * tree-completion accounting already treats them as resolved rather than
- * pending.
+ * CLOUD-SIB-FATAL, 2026-11-05 (S14): task 155 died with AUTH 401 and 156/157
+ * sat in 'ожидает' forever - the guard kept refusing them and nothing recorded
+ * why. That fix CANCELLED the waiting tail: the row became 'отменена' with a
+ * recorded blocked_reason. It worked, and it also invented a lie: 'отменена'
+ * means "somebody deliberately cancelled this task", and nobody cancelled
+ * anything - a predecessor's death did it. It also hid the chain state from
+ * the tree-completion accounting and left the founder with nothing to restart.
  *
- * Only siblings of the same parent that are STILL 'ожидает' are touched.
- * An already-'готова' sibling is never downgraded, and a 'partial' one is
- * left alone: only the order-blocked tail of the chain is doomed, because
- * the guard resolves order sequentially (i/n waits for i-1/n, so once i-1
- * can never be 'готова', nothing after it can either).
+ * 2026-11-23 (B1): a harness-side failure (artifact guard, manifest preflight,
+ * expired acceptance window) stopped cancelling - "no result was produced" is
+ * not the task's death.
  *
- * What this deliberately does NOT do: loosen siblingOrderOk so a terminal
- * predecessor lets a later sibling RUN. That "run it anyway" behavior was
- * tried and rejected - tests/cloud_queue_contract.mjs normatively requires
- * "Sibling 2 must be rejected when prior sibling is 'провал'", and that
- * fail-closed rule is deliberate (same philosophy as CHECKLIST-FAIL-CLOSED):
- * a sequential chain must not continue past a step that died, because what
- * follows is built on a broken foundation. The guard therefore still says
- * no. This cascade is the answer to the hang instead: it TERMINATES the
- * waiting tail with a recorded reason, so it neither hangs nor runs.
+ * 2026-11-24 (founder's brief, defect 1): even a genuine terminal death no
+ * longer cancels. The reference contour is the LOCAL queue (queue.sh
+ * sibling-order guard, ~3650-3700): when a predecessor is dead the successor
+ * is skipped from the pass (`continue`) and its line stays in the queue - the
+ * branch waits for the owner to restart the parent. The cloud now does the
+ * same: the row stays 'ожидает', the order guard keeps skipping it on every
+ * pass, and the only thing written here is the LOG plus the escalation the
+ * owner receives. No status write, no blocked_reason: blocking is the order
+ * guard's job, and a blocked_reason on a waiting row would make that row's own
+ * future death look terminal (isRetryableFailureTask).
+ *
+ * What this still does NOT do: loosen siblingOrderOk so a terminal predecessor
+ * lets a later sibling RUN. tests/cloud_queue_contract.mjs normatively
+ * requires "Sibling 2 must be rejected when prior sibling is 'провал'", and
+ * that fail-closed rule is deliberate: a sequential chain must not continue
+ * past a step that died, because what follows is built on a broken foundation.
+ * Skipped is not running, and skipped is what the local queue does.
  *
  * @param {object} task - the failed task row (needs .text for its marker)
  * @param {import("@libsql/client").Client} client
- * @returns {Promise<{parentId: string|null, resolved: number[]}>}
+ * @returns {Promise<{parentId: string|null, waiting: number[]}>} ids that stay
+ *   'ожидает' behind the dead predecessor (an empty list means nothing waited)
  */
 async function blockDependentSiblings(task, client) {
   const parentId = null;
-  let resolved = [];
+  let waiting = [];
   try {
     // Defense in depth: only a TERMINAL death freezes a chain.
     //
@@ -1415,17 +1415,17 @@ async function blockDependentSiblings(task, client) {
     const harnessOutcome = isHarnessSideFailure(task.result || task.message || "");
     if (harnessOutcome) {
       console.log(`[${new Date().toISOString()}] SIB_CASCADE: task ${task.id} failed on the harness side (${harnessOutcome}) - its sibling chain stays in 'ожидает', no cascade`);
-      return { parentId: null, resolved: [] };
+      return { parentId: null, waiting };
     }
     const terminal = task.status === 'провал_фатальный'
       || Boolean(task.blocked_reason)
       || (task.status === 'провал' && !stillRetryable);
     if (!terminal) {
       console.log(`[${new Date().toISOString()}] SIB_CASCADE: task ${task.id} is '${task.status}' (retry_count=${meta.retry_count || 0}) - not terminal, leaving its sibling chain to wait`);
-      return { parentId: null, resolved: [] };
+      return { parentId: null, waiting };
     }
     const sib = parseSiblingMarker(task.text);
-    if (!sib) return { parentId: null, resolved: [] };
+    if (!sib) return { parentId: null, waiting };
 
     const dependents = await client.execute({
       // Same parent, same total, still waiting. 'parent:' is anchored to the
@@ -1440,24 +1440,20 @@ async function blockDependentSiblings(task, client) {
       // 'ожидает', so it cannot be selected by this query - asserted here
       // rather than trusted).
       if (String(dep.id) === String(task.id)) continue;
-      const note = `${reason} (задача ${dep.id} отменена, а не оставлена в 'ожидает')`;
-      const upd = await client.execute({
-        // Guarded on 'ожидает' so two concurrent cascades cannot fight.
-        sql: `UPDATE tasks SET status = 'отменена', blocked_reason = ?, result = ? WHERE id = ? AND status = 'ожидает'`,
-        args: [reason, note, dep.id],
-      });
-      if (upd.rowsAffected > 0) {
-        resolved.push(dep.id);
-        console.log(`[${new Date().toISOString()}] SIB_CASCADE: task ${dep.id} cancelled - its order chain is behind ${task.id}, which failed terminally`);
-      }
+      // 2026-11-24 (founder's brief, defect 1): the row STAYS 'ожидает'.
+      // Nothing is written: the order guard already skips it on every pass,
+      // which is exactly what the local queue does with the same situation,
+      // and a 'отменена' here would claim a decision nobody made.
+      waiting.push(dep.id);
+      console.log(`[${new Date().toISOString()}] SIB_CASCADE: task ${dep.id} stays 'ожидает' - its order chain is behind ${task.id}, which died terminally; the order guard skips it until the owner restarts the parent`);
     }
-    if (resolved.length > 0) {
-      console.log(`[${new Date().toISOString()}] SIB_CASCADE: ${resolved.length} dependent task(s) of parent ${sib.parentId} switched to 'отменена' after ${task.id} failed`);
+    if (waiting.length > 0) {
+      console.log(`[${new Date().toISOString()}] SIB_CASCADE: ${waiting.length} dependent task(s) of parent ${sib.parentId} wait in 'ожидает' after ${task.id} failed - nothing cancelled, the owner restarts the parent (reason: ${reason})`);
     }
-    return { parentId: sib.parentId, resolved };
+    return { parentId: sib.parentId, waiting };
   } catch (err) {
     console.log(`[${new Date().toISOString()}] SIB_CASCADE: error: ${redactSecrets(err.message)}`);
-    return { parentId, resolved };
+    return { parentId, waiting };
   }
 }
 
@@ -2218,17 +2214,18 @@ async function run() {
         { id: taskId, status, text: task.text, result: result.message, metadata: JSON.stringify({ ...(prevRetryCount ? { retry_count: retryCount } : {}), retry_budget_exhausted: retryBudgetExhausted, last_failure_reason: verdict.reason }) },
         client
       );
-      if (cascade.resolved.length > 0) {
+      if (cascade.waiting.length > 0) {
         await writeChatAlert({
           type: EXECUTION_EVENTS.SIB_CASCADE,
           task: taskId,
           from: null,
           to: null,
-          error: `${cascade.resolved.length} sibling task(s) cancelled after task ${taskId} failed terminally`,
-          details: `Parent ${cascade.parentId}: cancelled ${cascade.resolved.join(", ")}. ` +
-            `Reason: predecessor ${taskId} is terminal and can never become 'готова', so the ` +
-            `order-guarded tail of the chain would wait forever (real case: task 155 AUTH 401 ` +
-            `left 156/157 parked in 'ожидает').`,
+          error: `${cascade.waiting.length} sibling task(s) stay 'ожидает' after task ${taskId} failed terminally`,
+          details: `Parent ${cascade.parentId}: waiting ${cascade.waiting.join(", ")}. ` +
+            `Reason: predecessor ${taskId} is terminal and can never become 'готова', so the order ` +
+            `guard skips the tail of the chain from every pass - nothing is cancelled, and the ` +
+            `chain resumes when the owner restarts the parent (real case: task 155 AUTH 401 left ` +
+            `156/157 parked; the 2026-11-05 'cancel the tail' answer was reversed 2026-11-24).`,
         }).catch(() => {});
       }
     } catch (cascadeErr) {

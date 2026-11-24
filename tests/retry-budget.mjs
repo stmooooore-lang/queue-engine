@@ -125,8 +125,8 @@ const retryable = await blockDependentSiblings({
   result: 'dsh: AUTH: 401: "Invalid API Key" invalid_api_key',
   metadata: JSON.stringify({ retry_count: 1, retryable: true, failed_at: epoch(10) }),
 }, db2);
-check("retryable 'провал' cancels NOTHING - the chain keeps waiting for its retry",
-  retryable.resolved.length === 0, JSON.stringify(retryable.resolved));
+check("retryable 'провал' holds NOTHING - the chain keeps waiting for its retry",
+  retryable.waiting.length === 0, JSON.stringify(retryable.waiting));
 const s2 = (await db2.execute({ sql: "SELECT status FROM tasks WHERE id=2" })).rows[0];
 check("sibling 2 is still 'ожидает' and un-blocked", s2.status === "ожидает" && !s2.blocked_reason, s2.status);
 
@@ -136,15 +136,13 @@ const exhausted = await blockDependentSiblings({
   result: 'dsh: AUTH: 401: "Invalid API Key" invalid_api_key (3 attempts)',
   metadata: JSON.stringify({ retry_count: 3, retryable: false, retry_budget_exhausted: true, failed_at: epoch(600) }),
 }, db2);
-check("spent budget / fatal verdict cancels BOTH waiting siblings",
-  exhausted.resolved.length === 2, JSON.stringify(exhausted.resolved));
+check("spent budget / fatal verdict holds BOTH waiting siblings (nothing cancelled)",
+  exhausted.waiting.length === 2, JSON.stringify(exhausted.waiting));
 const final2 = (await db2.execute({ sql: "SELECT status, blocked_reason FROM tasks WHERE id=2" })).rows[0];
 const final3 = (await db2.execute({ sql: "SELECT status FROM tasks WHERE id=3" })).rows[0];
-check("both siblings terminate as 'отменена' with a reason",
-  final2.status === "отменена" && String(final2.blocked_reason).length > 20 && final3.status === "отменена",
+check("both siblings STAY 'ожидает' with nothing written on them (owner restarts the parent)",
+  final2.status === "ожидает" && !final2.blocked_reason && final3.status === "ожидает",
   `2=${final2.status} 3=${final3.status}`);
-check("the reason records the retry bookkeeping",
-  /попыток: 3/.test(String(final2.blocked_reason)), final2.blocked_reason);
 
 // a legacy 'провал' row with no metadata is treated as terminal? No: unspent
 // budget -> the chain keeps waiting. The opposite would freeze a whole tree
@@ -152,8 +150,16 @@ check("the reason records the retry bookkeeping",
 const legacy = await blockDependentSiblings({
   id: 1, status: "провал", text: "[SIB 1/3 parent:1] a", result: "old failure", metadata: null,
 }, db2);
-check("a legacy 'провал' keeps the chain waiting too (no failed_at -> not a terminal verdict)",
-  legacy.resolved.length === 0, JSON.stringify(legacy.resolved));
+// NOTE: this check used to expect an EMPTY hold, and it passed by accident of
+// the previous behaviour - the case above it CANCELLED tasks 2 and 3, so a
+// 'ожидает'-only query found nothing left to hold. With cancellation gone
+// (founder's brief 2026-11-24, defect 1) the rows are still there, and the
+// honest expectation is the founder's rule itself: a legacy verdict holds the
+// waiting tail in 'ожидает' and writes NOTHING on it.
+check("a legacy 'провал' holds the waiting tail in 'ожидает' and writes nothing",
+  legacy.waiting.length === 2
+    && (await db2.execute({ sql: "SELECT status, blocked_reason FROM tasks WHERE id IN (2,3)" })).rows.every(r => r.status === "ожидает" && !r.blocked_reason),
+  JSON.stringify(legacy.waiting));
 db2.close();
 
 console.log(`\n=== ${pass} passed, ${fail} failed ===`);

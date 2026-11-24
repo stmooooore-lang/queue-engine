@@ -6,10 +6,14 @@
  * sibling-order guard only ever accepted a predecessor in 'готова'.
  * One auth error froze an entire triage-split tree with no record of why.
  *
- * The fix: blockDependentSiblings() - WRITES. When a triage-split subtask
- * dies a TERMINAL death, the still-waiting tail of its sibling tree is
- * switched to 'отменена' with a recorded reason, so it neither hangs
- * forever nor runs on a broken foundation.
+ * The fix - revised twice, final answer 2026-11-24 (founder's brief,
+ * defect 1): blockDependentSiblings() WRITES NOTHING to the waiting tail.
+ * When a triage-split subtask dies a TERMINAL death the tail stays 'ожидает'
+ * and the order guard skips it from every pass, exactly as the local queue
+ * (queue.sh) skips a successor whose predecessor is dead: the branch waits for
+ * the owner to restart the parent. The 2026-11-05 'cancel the tail' answer and
+ * its 'отменена' write are gone; 'отменена' means "a human cancelled this",
+ * and no human did.
  *
  * RETRY-BUDGET, 2026-11-06 changed what "terminal" means: a plain 'провал'
  * is now a RETRYABLE verdict (the predecessor is expected back - most
@@ -25,10 +29,11 @@
  * pins exactly that, so a future "just let it run" change cannot slip in.
  *
  * Cases:
- *  1. regression: the live S14 shape recovers end to end - the guard still
- *     refuses (as required), and the cascade is what terminates the tail.
- *  2. regression: a fresh terminal failure cancels only the waiting tail;
- *     already-'готова' work is never downgraded.
+ *  1. regression: the live S14 shape - the guard still refuses (as required)
+ *     and the cascade leaves BOTH waiting rows in 'ожидает' with nothing
+ *     written on them.
+ *  2. regression: a fresh terminal failure holds only the waiting tail;
+ *     already-'готова' work is never downgraded and no row is rewritten.
  *  3. negative: a paused ('ожидает' = provider sleeping) predecessor must
  *     NOT cancel its siblings - that work is merely waiting to be retried.
  *  4. negative: a non-marker task is not part of a tree - no-op.
@@ -97,21 +102,22 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
   const held = await order(await get(db, 156));
   check("guard still rejects 156 while 155 is 'провал' (fail-closed, as contracted)", held === false, `got ${held}`);
 
-  // Production order: 155's terminal failure cascades to its waiting tail.
-  // THIS is what breaks the hang - it terminates the tail instead of
-  // releasing it to burn a doomed attempt on a broken foundation.
+  // Production order: 155's terminal failure is recorded against its waiting
+  // tail - reported, logged, escalated - and the tail itself is NOT touched:
+  // it stays 'ожидает' and the guard keeps skipping it, which is the same
+  // thing the local queue does (queue.sh: ~3690, TERMINAL -> continue).
   const res = await blockDependentSiblings({ id: 155, status: "провал_фатальный", text: T155, result: "ERR_AUTH_FAILURE 401", metadata: JSON.stringify({ retry_count: MAX, retryable: false, retry_budget_exhausted: true }) }, db);
-  check("cascade resolves exactly the two waiting siblings 156 and 157",
-    res.resolved.length === 2 && String(res.parentId) === "155", JSON.stringify(res));
+  check("cascade reports exactly the two waiting siblings 156 and 157",
+    res.waiting.length === 2 && String(res.parentId) === "155", JSON.stringify(res));
 
   const r156 = await get(db, 156);
   const r157 = await get(db, 157);
-  check("both 156 and 157 are terminal 'отменена' (never picked again)",
-    r156.status === "отменена" && r157.status === "отменена",
+  check("both 156 and 157 STAY 'ожидает' - nothing is cancelled (owner restarts the parent)",
+    r156.status === "ожидает" && r157.status === "ожидает",
     `156=${r156.status} 157=${r157.status}`);
-  check("both carry a blocking reason naming the dead predecessor",
-    /155/.test(r156.blocked_reason || "") && /155/.test(r157.blocked_reason || ""),
-    `156="${r156.blocked_reason}"`);
+  check("neither carries a blocking reason - blocking is the guard's job, not a row write",
+    !r156.blocked_reason && !r157.blocked_reason,
+    `156="${r156.blocked_reason}" 157="${r157.blocked_reason}"`);
 
   check("guard STILL refuses 157 even though 156 is now terminal (fail-closed preserved)",
     (await order(r157)) === false);
@@ -124,7 +130,8 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
 
 // ---------------------------------------------------------------- case 2
 // A tree where an earlier sibling already succeeded. Only the waiting tail
-// after the dead one may be cancelled - completed work must survive.
+// behind the dead one is affected, and only by being reported - completed
+// work must survive and no waiting row may be rewritten.
 {
   const db = await freshDb([
     row(151, "готова", "[SIB 1/3 parent:150]", "done"),
@@ -133,12 +140,14 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
   ]);
   const res = await blockDependentSiblings({ id: 155, status: "провал_фатальный", text: "[SIB 2/3 parent:150] do part 155", result: "ERR_AUTH_FAILURE 401", metadata: JSON.stringify({ retry_count: MAX, retryable: false, retry_budget_exhausted: true }) }, db);
 
-  check("cascade reports the parent it resolved", String(res.parentId) === "150", JSON.stringify(res.parentId));
-  check("cascade resolved exactly the one waiting sibling", res.resolved.length === 1 && String(res.resolved[0]) === "156", JSON.stringify(res.resolved));
+  check("cascade reports the parent it holds", String(res.parentId) === "150", JSON.stringify(res.parentId));
+  check("cascade holds exactly the one waiting sibling", res.waiting.length === 1 && String(res.waiting[0]) === "156", JSON.stringify(res.waiting));
 
   const r156 = await get(db, 156);
-  check("156 is now terminal 'отменена'", r156.status === "отменена", `got ${r156.status}`);
-  check("156 carries a readable blocking reason", String(r156.blocked_reason).length > 20 && /155/.test(r156.blocked_reason), r156.blocked_reason);
+  check("156 stays 'ожидает' - completed work is never downgraded and waiting work is never cancelled",
+    r156.status === "ожидает", `got ${r156.status}`);
+  check("156 carries no blocking reason (no row write for a waiting task)",
+    !r156.blocked_reason, r156.blocked_reason);
 
   const r151 = await get(db, 151);
   check("already-'готова' sibling 151 is left untouched", r151.status === "готова" && !r151.blocked_reason, `${r151.status}/${r151.blocked_reason}`);
@@ -157,7 +166,7 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
     row(156, "ожидает", "[SIB 2/3 parent:155]"),
   ]);
   const res = await blockDependentSiblings({ id: 155, status: "ожидает", text: T155, result: "paused" }, db);
-  check("paused chain: cascade resolves nothing", res.resolved.length === 0, JSON.stringify(res.resolved));
+  check("paused chain: cascade holds nothing", res.waiting.length === 0, JSON.stringify(res.waiting));
 
   const r156 = await get(db, 156);
   check("paused chain: 156 stays 'ожидает' and un-blocked (a real wait, not a hang)",
@@ -174,7 +183,7 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
 {
   const db = await freshDb([ row(900, "провал", "plain task text with no marker", "boom") ]);
   const res = await blockDependentSiblings({ id: 900, status: "провал_фатальный", text: "plain task text with no marker", result: "boom", metadata: JSON.stringify({ retry_count: MAX }) }, db);
-  check("non-marker task: cascade is a no-op", res.parentId === null && res.resolved.length === 0, JSON.stringify(res));
+  check("non-marker task: cascade is a no-op", res.parentId === null && res.waiting.length === 0, JSON.stringify(res));
   db.close();
 }
 
@@ -184,8 +193,8 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
 // "the work is done, the human decides" - that is NOT a reason to stop
 // computing. The skip set is exactly the states where the predecessor has
 // stopped being work-in-progress: готово / принято / ждёт приёмки /
-// просрочено / отменена. 'провал_фатальный' is deliberately NOT in it -
-// it cascades instead of skipping.
+// просрочено / отменена. 'провал_фатальный' is deliberately NOT in it: a dead
+// predecessor HOLDS the successor back (guard), it never lets it run.
 {
   const SKIP = ["готова", "принята", "ждёт_приёмки", "ждёт_приёмки_просрочено", "отменена"];
   const HOLD = ["ожидает", "выполняется", "провал", "част_ично", "partial", "провал_фатальный", "не существует"];
@@ -242,9 +251,11 @@ console.log("=== CLOUD-SIB-FATAL regression tests ===\n");
     const order = makeSiblingOrderOk(db);
     check("fatal predecessor is NOT a skip state", (await order(await get(db, 701))) === false);
     const res = await blockDependentSiblings({ id: 700, status: "провал_фатальный", text: "[SIB 1/2 parent:700] do part 700", result: "ERR_AUTH_FAILURE", metadata: JSON.stringify({ retry_count: MAX, retryable: false, retry_budget_exhausted: true }) }, db);
-    check("fatal cascade cancels the waiting successor", res.resolved.length === 1 && String(res.resolved[0]) === "701", JSON.stringify(res));
+    check("fatal cascade holds the waiting successor instead of cancelling it",
+      res.waiting.length === 1 && String(res.waiting[0]) === "701", JSON.stringify(res));
     const r701 = await get(db, 701);
-    check("cancelled successor is 'отменена' (cascade, not skip)", r701.status === "отменена", r701.status);
+    check("held successor stays 'ожидает' with nothing written on it (guard, not skip)",
+      r701.status === "ожидает" && !r701.blocked_reason, `${r701.status}/${r701.blocked_reason}`);
     db.close();
   }
 }
