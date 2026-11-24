@@ -3996,10 +3996,13 @@ const EXECUTION_EVENTS = {
   STUCK_TASK: "stuck_task",
   RATE_LIMIT_PAUSE: "rate_limit_pause",
   AUTO_LOWER: "auto_lower",
-  // CLOUD-SIB-FATAL, 2026-11-05: the sibling chain was terminated because
-  // its predecessor died a terminal death. Distinct from "failure" (which
-  // is the failed task itself) and from "loop"/"stuck_task" (which describe
-  // ONE task going in circles) - this records a whole tree being resolved.
+  // CLOUD-SIB-FATAL, 2026-11-05: the sibling chain ahead of a task that died a
+  // terminal death. Distinct from "failure" (which is the failed task itself)
+  // and from "loop"/"stuck_task" (which describe ONE task going in circles) -
+  // this records a whole chain waiting behind a dead predecessor.
+  // 2026-11-24 (founder's brief, defect 1): "resolved" here means the waiting
+  // siblings are NAMED and left in 'ожидает' (the order guard skips them) - it
+  // no longer means they were cancelled. See blockDependentSiblings().
   SIB_CASCADE: "sib_cascade",
 };
 
@@ -4900,6 +4903,31 @@ async function doWork(text, task) {
   };
 }
 
+// 2026-11-24 (founder's brief, defect 3): the cloud's escalations only ever
+// reached Turso + the workflow log, so a founder who does not watch the
+// workflow never learned that a task died. Recipient resolution is shared with
+// the existing failure-notification step in executor.yml (TELEGRAM_ADMIN_CHAT_ID)
+// and falls back to the same founder chat the LOCAL queue notifies
+// (queue.sh notify_telegram(), CLAUDE.md). One bot, one recipient, one format.
+function telegramRecipientChatId(alert = {}) {
+  const fromEnv = process.env.TELEGRAM_ADMIN_CHAT_ID || process.env.TELEGRAM_CHAT_ID;
+  if (fromEnv) return String(fromEnv);
+  if (alert.chatId) return String(alert.chatId);
+  return "1568126"; // founder's personal chat_id, same as queue.sh/CLAUDE.md
+}
+
+// Compact, single-line-per-fact escalation text. Telegram caps a message at
+// 4096 characters; a full task result does not belong in a ping, so the header
+// carries the verdict and the details carry the first lines of the cause.
+function telegramEscalationText(alert = {}, ts) {
+  const head = `🚨 Очередь (облако): ${alert.type || "alert"} · задача ${alert.task || "?"}`;
+  const from = alert.from ? ` (${alert.from}` + (alert.to ? `→${alert.to})` : ")") : "";
+  const firstLine = (text) => String(text || "").split("\n").filter(Boolean).slice(0, 4).join(" | ");
+  const body = [alert.error ? `Причина: ${firstLine(alert.error)}` : "", alert.details ? `Детали: ${firstLine(alert.details)}` : ""].filter(Boolean).join("\n");
+  const text = `${head}${from}\n${body}\nВремя: ${ts}`.trim();
+  return text.length > 3500 ? `${text.slice(0, 3490)}\n…(обрезано, полный текст в chat_alerts Turso)` : text;
+}
+
 async function notifyTelegram(chatId, message) {
   const url = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`;
   try {
@@ -4916,40 +4944,84 @@ async function notifyTelegram(chatId, message) {
 /**
  * Эскалация фаундеру при исчерпании лимитов/зацикливании.
  * Вызывается когда все провайдеры исчерпаны или обнаружен loop.
- * AUTO-LOWER-ON-STALE: сохраняет escalated_at и escalation_count в metadata задачи.
+ * AUTO-LOWER-ON-STALE: сохраняет escalated_at и escalation_count в metadata задачи
+ * (с фолбэком в поле result, если колонка metadata отсутствует).
+ *
+ * @param {string|number} taskId - ID задачи
+ * @param {string|Error} error - Ошибка
+ * @param {string} provider - Провайдер
+ * @param {import("@libsql/client").Client|string} [dbOrChatId=client] - Клиент БД или custom chatId
+ * @returns {Promise<{escalated_at: string, escalation_count: number}|null>}
  */
-async function escalateToFounder(taskId, error, provider) {
-  const founderChatId = "1568126"; // founder's personal Telegram chat_id
+async function escalateToFounder(taskId, error, provider, dbOrChatId = client) {
+  let db = client;
+  let founderChatId = "1568126"; // founder's personal Telegram chat_id
+  if (typeof dbOrChatId === "string") {
+    founderChatId = dbOrChatId;
+  } else if (dbOrChatId && typeof dbOrChatId.execute === "function") {
+    db = dbOrChatId;
+  }
+
   const msg = `🚨 ЭСКАЛЯЦИЯ: задача ${taskId} провалилась на ${provider}\nОшибка: ${error}\nВсе провайдеры исчерпаны или зациклены.`;
   await notifyTelegram(founderChatId, msg);
 
+  if (!taskId) {
+    return null;
+  }
+
   // AUTO-LOWER-ON-STALE: record escalation timestamp and increment counter in task metadata
+  // (or fallback into result field if metadata column does not exist).
   try {
-    const taskRes = await client.execute({ sql: "SELECT metadata FROM tasks WHERE id = ?", args: [taskId] });
-    const task = taskRes.rows[0];
     let metadata = {};
-    if (task?.metadata) {
-      try { metadata = JSON.parse(task.metadata); } catch {}
+    let hasMetadataCol = true;
+    try {
+      const taskRes = await db.execute({ sql: "SELECT metadata FROM tasks WHERE id = ?", args: [taskId] });
+      const task = taskRes.rows && taskRes.rows[0];
+      if (task?.metadata) {
+        try { metadata = JSON.parse(task.metadata); } catch {}
+      }
+    } catch {
+      hasMetadataCol = false;
     }
+
     const now = new Date().toISOString();
     const escalationCount = (metadata.escalation_count || 0) + 1;
     metadata.escalated_at = now;
     metadata.escalation_count = escalationCount;
-    await client.execute({
-      sql: "UPDATE tasks SET metadata = ? WHERE id = ?",
-      args: [JSON.stringify(metadata), taskId]
-    });
-    // Log auto-lower event to chat_alerts
+
+    if (hasMetadataCol) {
+      await db.execute({
+        sql: "UPDATE tasks SET metadata = ? WHERE id = ?",
+        args: [JSON.stringify(metadata), taskId]
+      });
+    } else {
+      await db.execute({
+        sql: "UPDATE tasks SET result = coalesce(result, '') || ? WHERE id = ?",
+        args: [`\n[ESCALATED_AT: ${now}] [ESCALATION_COUNT: ${escalationCount}]`, taskId]
+      });
+    }
+
+    // Log the escalation to chat_alerts. escalation_count is accounting for
+    // escalations only — the lowering budget is lower_count, capped by
+    // ESCALATION_MAX_LOWER in dispatcher.mjs (2026-11-12, AUTO-LOWER-ON-STALE).
+    const maxLower = Number(process.env.ESCALATION_MAX_LOWER) || ESCALATION_MAX_LOWER;
+    // telegram:false - this path already sent its own richer Telegram message
+    // above (same bot, same founder chat); writeChatAlert's generic escalation
+    // must not duplicate it (founder's brief 2026-11-24, defect 3).
     await writeChatAlert({
       type: EXECUTION_EVENTS.AUTO_LOWER,
       task: taskId,
       from: provider,
       to: null,
       error: `Escalation #${escalationCount} recorded`,
-      details: `Task ${taskId} escalated to founder at ${now}. Escalation count: ${escalationCount}/${ESCALATION_MAX_LOWER}`
-    }).catch(() => {});
+      details: `Task ${taskId} escalated to founder at ${now}. Escalation count: ${escalationCount} (lowering budget lower_count is capped at ${maxLower}, see dispatcher.mjs)`,
+      telegram: false
+    }, db).catch(() => {});
+
+    return { escalated_at: now, escalation_count: escalationCount };
   } catch (e) {
     console.log(`[${new Date().toISOString()}] AUTO-LOWER: failed to record escalation metadata for task ${taskId}: ${e.message}`);
+    return null;
   }
 }
 
@@ -4996,6 +5068,28 @@ async function writeChatAlert(alert, db = client) {
 
   const alertJson = { ts, type, task, from, to, error, details };
   console.log(`[${ts}] [chat_alert] ${JSON.stringify(alertJson)}`);
+
+  // 2026-11-24 (founder's brief, defect 3): an escalation that only lives in
+  // Turso is invisible to the human it exists for - the queue stopped being
+  // quiet and became silent. Every alert now ALSO goes to Telegram: one bot
+  // (TELEGRAM_BOT_TOKEN, the same token executor.yml already uses for its
+  // failure ping), one recipient (telegramRecipientChatId, the same founder
+  // chat the local queue notifies), one format (telegramEscalationText).
+  // Callers that send their own richer Telegram message (escalateToFounder)
+  // pass telegram:false so the founder gets one message per event, not two.
+  // Never allowed to break the caller: no token -> no-op, send failure -> log.
+  if (alert.telegram !== false) {
+    try {
+      const token = process.env.TELEGRAM_BOT_TOKEN;
+      if (token) {
+        const chatId = alert.chatId ? String(alert.chatId) : telegramRecipientChatId();
+        await notifyTelegram(chatId, telegramEscalationText(alertJson, ts));
+      }
+    } catch (err) {
+      console.error(`[${ts}] writeChatAlert: telegram escalation failed: ${redactSecrets(err?.message || err)}`);
+    }
+  }
+
   return { success: true, alert: alertJson };
 }
 

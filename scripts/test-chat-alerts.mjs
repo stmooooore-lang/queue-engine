@@ -11,6 +11,9 @@
  * 4. writeChatAlert redacts sensitive tokens (GCP service account, sk-... keys, master keys)
  *    before writing to database.
  * 5. loadTursoCredentials correctly reads credentials from env or keys.txt.
+ * 6. (2026-11-24, founder's brief defect 3) every alert ALSO messages Telegram -
+ *    one bot, one recipient, one format - and a caller may opt out (telegram:false)
+ *    when it sends its own richer message, so one event is one message.
  */
 
 import assert from "node:assert/strict";
@@ -22,6 +25,12 @@ import {
 } from "./executor.mjs";
 
 console.log("Starting chat_alerts verification suite...");
+
+// 2026-11-24 (founder's brief, defect 3): writeChatAlert now also messages Telegram
+// for every alert. This suite runs offline - and in CI it runs with a REAL token in
+// the environment - so the token is neutralised here. The bridge itself is exercised
+// below with a stubbed fetch: never the real bot, never the real founder chat.
+process.env.TELEGRAM_BOT_TOKEN = "";
 
 // In-memory isolated libSQL test client
 const testClient = createClient({ url: "file::memory:" });
@@ -153,5 +162,68 @@ console.log("Test 4: Verify loadTursoCredentials...");
 const creds = loadTursoCredentials();
 assert.ok(creds.url, "URL must be populated (either from env, keys.txt, or memory)");
 console.log("  ✓ loadTursoCredentials returned URL:", creds.url.startsWith("libsql://") ? "libsql URL (remote)" : creds.url);
+
+// ---------------------------------------------------------------------
+// 5. Telegram escalation bridge (2026-11-24, founder's brief defect 3)
+// ---------------------------------------------------------------------
+console.log("Test 5: Verify every alert reaches Telegram, and opt-out works...");
+
+const realFetch = globalThis.fetch;
+let sent = null;
+globalThis.fetch = async (url, init) => {
+  sent = { url: String(url), body: JSON.parse(init.body) };
+  return { ok: true, json: async () => ({ ok: true }) };
+};
+
+// token present -> the alert must leave the machine
+process.env.TELEGRAM_BOT_TOKEN = "stub-token-not-a-real-secret";
+await writeChatAlert({
+  ts: "2026-11-24T00:00:00.000Z",
+  type: "failure",
+  task: "TASK-TG-TEST",
+  from: "groq",
+  to: null,
+  error: "provider chain exhausted after every fallback",
+  details: `Task TASK-TG-TEST died on the harness side.\nSecond cause line.\nThird cause line.`,
+}, testClient);
+
+assert.ok(sent, "an alert must be sent to Telegram, not only written to Turso");
+assert.ok(sent.url.includes("api.telegram.org/botstub-token-not-a-real-secret/sendMessage"),
+  `telegram send must go to the api, got ${sent.url}`);
+assert.equal(sent.body.chat_id, "1568126", "default recipient is the founder chat (same one queue.sh notifies)");
+assert.ok(sent.body.text.includes("failure"), "the message must name the alert type");
+assert.ok(sent.body.text.includes("TASK-TG-TEST"), "the message must name the task");
+assert.ok(sent.body.text.includes("provider chain exhausted"), "the message must carry the cause's first line");
+assert.ok(sent.body.text.includes("Third cause line"), "details are summarised, not silently dropped");
+assert.ok(sent.body.text.length < 4000, `a telegram message stays under the 4096 cap, got ${sent.body.text.length}`);
+
+// explicit recipient is honoured (the workflow's TELEGRAM_ADMIN_CHAT_ID path)
+sent = null;
+await writeChatAlert({
+  type: "rate_limit_pause",
+  task: "TASK-TG-2",
+  chatId: "5550001",
+  error: "all providers are at capacity",
+}, testClient);
+assert.ok(sent && sent.body.chat_id === "5550001", `an explicit chatId must win, got ${sent?.body?.chat_id}`);
+
+// opt-out: a caller that sends its own richer message must not double-notify
+sent = null;
+await writeChatAlert({
+  type: "auto_lower",
+  task: "TASK-TG-3",
+  error: "Escalation #2 recorded",
+  telegram: false,
+}, testClient);
+assert.ok(sent === null, "telegram:false must suppress the generic escalation exactly");
+
+// no token -> silent no-op, never a crash (the local-free invariant too)
+process.env.TELEGRAM_BOT_TOKEN = "";
+sent = null;
+await writeChatAlert({ type: "failure", task: "TASK-TG-4", error: "no token configured" }, testClient);
+assert.ok(sent === null, "without a token the bridge is a no-op");
+
+globalThis.fetch = realFetch;
+console.log("  ✓ Every alert reaches Telegram with the task, the cause and the 4096 cap; telegram:false opts out.");
 
 console.log("\nALL TESTS PASSED: chat_alerts table and writeChatAlert functionality verified successfully.");
