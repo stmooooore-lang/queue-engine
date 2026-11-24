@@ -3123,8 +3123,19 @@ function checkoutTaskBranch(text) {
 // "иначе весь исполнитель ложился" была бы выдуманным фактом и снята.
 //
 // PROVIDER_CONFIG.groq НЕ удалён - вернётся одной строкой, когда ключ
-// починят. Порядок после исключения: nvidia -> openrouter -> google -> vertex.
-const PROVIDER_ORDER = ["nvidia", "openrouter", "google", "vertex"];
+// починят. Порядок после исключения: nvidia -> openrouter -> google.
+//
+// VERTEX-REMOVED (again) 2026-11-24: FIX-VERTEX-403-AUTH-e had put "vertex"
+// back as the LAST element of this chain, as "a reserve". The founder's
+// decision of 2026-11-18 stands and is stronger than a reserve: vertex is the
+// paid provider, and a reserve still spends real money the moment the free
+// tiers are exhausted - the requirement is zero, not almost-zero. The chain is
+// therefore ["nvidia", "openrouter", "google"] and vertex is NOT a fallback:
+// when all three are out of quota the task waits for the next pass instead of
+// silently spending. PROVIDER_CONFIG has carried no vertex entry since
+// 2026-11-18; resolveVertexBaseURL() below is kept only because its tests
+// still call it.
+const PROVIDER_ORDER = ["nvidia", "openrouter", "google"];
 const PROVIDER_CONFIG = {
   // 2026-11-08 (hotfix): groq выключен - ключ отдаёт 401 (аккаунт
   // заблокирован). Блок сохранён закомментированным: возврат = убрать
