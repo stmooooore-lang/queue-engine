@@ -25,7 +25,7 @@
 import { createClient } from "@libsql/client";
 import { spawn, execSync } from "node:child_process";
 import { writeFile, readFile, unlink, mkdir, readdir, stat, appendFile } from "node:fs/promises";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1217,15 +1217,15 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
         // Check for 'отменена' status
         const anyCancelled = children.some(r => r.status === 'отменена');
         
-        // Check if any failed/cancelled child has a retry indicator
+        // Check if any failed/cancelled child is missing a retry indicator
+        // Parent stays 'выполняется' if any child has failure in result or failed/cancelled without retry
         const failedOrCancelled = children.filter(r => r.status === 'провал' || r.blocked_reason || r.status === 'отменена');
-        const hasRetryIndicator = failedOrCancelled.some(r => {
+        const anyFailedOrCancelledWithoutRetry = failedOrCancelled.some(r => {
           const text = (r.text || '') + ' ' + (r.result || '');
-          return /\[(?:iteration|retry|attempt):\s*\d+\]/i.test(text) || /(?:iteration|retry|attempt)\s*#?\s*\d+/i.test(text);
+          return !(/\[(?:iteration|retry|attempt):\s*\d+\]/i.test(text) || /(?:iteration|retry|attempt)\s*#?\s*\d+/i.test(text));
         });
         
-        // Parent stays 'выполняется' if any child has failure in result or cancelled/failed without retry
-        const parentShouldWait = anyResultHasFailure || (anyFailed || anyCancelled) && !hasRetryIndicator;
+        const parentShouldWait = anyResultHasFailure || anyFailedOrCancelledWithoutRetry;
         
         if (allDone && !parentShouldWait) {
           const completionNote = `ДЕРЕВО ЗАДАЧ ЗАВЕРШЕНО: все ${children.length} подзадач выполнены успешно (подзадачи: ${children.map(c => c.id).join(', ')})`;
@@ -1243,7 +1243,7 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
         }
         // Parent stays 'выполняется' if acceptance criteria not met
         if (allDone && parentShouldWait) {
-          console.log(`[${new Date().toISOString()}] TREE_COMPLETION: parent task ${taskId} stays 'выполняется' (acceptance failed: resultFailure=${anyResultHasFailure}, failedOrCancelled=${anyFailed || anyCancelled}, hasRetry=${hasRetryIndicator})`);
+          console.log(`[${new Date().toISOString()}] TREE_COMPLETION: parent task ${taskId} stays 'выполняется' (acceptance failed: resultFailure=${anyResultHasFailure}, failedOrCancelled=${anyFailed || anyCancelled}, anyWithoutRetry=${anyFailedOrCancelledWithoutRetry})`);
         }
         return {
           treeComplete: false,
@@ -1254,7 +1254,7 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
           anyFailed,
           anyResultHasFailure,
           anyCancelled,
-          hasRetryIndicator
+          anyFailedOrCancelledWithoutRetry
         };
       }
     } catch (err) {
@@ -1292,15 +1292,15 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
     const failPatterns = /FAIL|NOT|провал/i;
     const anyResultHasFailure = siblings.some(r => r.result && failPatterns.test(r.result));
 
-    // Check if any failed/cancelled sibling has a retry indicator
+    // Check if any failed/cancelled sibling is missing a retry indicator
     const failedOrCancelled = siblings.filter(r => r.status === 'провал' || r.blocked_reason || r.status === 'отменена');
-    const hasRetryIndicator = failedOrCancelled.some(r => {
+    const anyFailedOrCancelledWithoutRetry = failedOrCancelled.some(r => {
       const text = (r.text || '') + ' ' + (r.result || '');
-      return /\[(?:iteration|retry|attempt):\s*\d+\]/i.test(text) || /(?:iteration|retry|attempt)\s*#?\s*\d+/i.test(text);
+      return !(/\[(?:iteration|retry|attempt):\s*\d+\]/i.test(text) || /(?:iteration|retry|attempt)\s*#?\s*\d+/i.test(text));
     });
 
     // Parent stays 'выполняется' if any sibling has failure in result or failed/cancelled without retry
-    const parentShouldWait = anyResultHasFailure || (failedSiblings.length > 0 || cancelledSiblings.length > 0) && !hasRetryIndicator;
+    const parentShouldWait = anyResultHasFailure || anyFailedOrCancelledWithoutRetry;
 
     if (isAllCompleted && !parentShouldWait) {
       console.log(`[${new Date().toISOString()}] TREE_COMPLETION: all ${siblings.length} siblings for parent ${parentId} are 'готова'. Marking parent complete.`);
@@ -1321,7 +1321,7 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
     }
     // Parent stays 'выполняется' if acceptance criteria not met
     if (isAllCompleted && parentShouldWait) {
-      console.log(`[${new Date().toISOString()}] TREE_COMPLETION: parent task ${parentId} stays 'выполняется' (acceptance failed: resultFailure=${anyResultHasFailure}, failedOrCancelled=${failedSiblings.length > 0 || cancelledSiblings.length > 0}, hasRetry=${hasRetryIndicator})`);
+      console.log(`[${new Date().toISOString()}] TREE_COMPLETION: parent task ${parentId} stays 'выполняется' (acceptance failed: resultFailure=${anyResultHasFailure}, failedOrCancelled=${failedSiblings.length > 0 || cancelledSiblings.length > 0}, anyWithoutRetry=${anyFailedOrCancelledWithoutRetry})`);
     } else {
       console.log(`[${new Date().toISOString()}] TREE_COMPLETION: tree for parent ${parentId} not yet complete (${completedSiblings.length}/${siblings.length} completed, ${partialSiblings.length} partial, ${pendingSiblings.length} pending, ${failedSiblings.length} failed, ${cancelledSiblings.length} cancelled)`);
     }
@@ -1335,7 +1335,7 @@ async function checkTreeCompletion(taskId, task = null, db = client) {
       failedCount: failedSiblings.length,
       cancelledCount: cancelledSiblings.length,
       anyResultHasFailure,
-      hasRetryIndicator
+      anyFailedOrCancelledWithoutRetry
     };
   } catch (err) {
     console.log(`[${new Date().toISOString()}] TREE_COMPLETION: error: ${redactSecrets(err.message)}`);
@@ -1644,11 +1644,118 @@ let activeTaskIdForCrashGuard = null;
  * (ARTIFACT-GUARD: empty tree, commit not on GitHub) sets success=false and
  * therefore lands in one of the 'провал' verdicts through this function.
  */
-function taskVerdictFromResult(result, ctx) {
-  if (result.success) return 'готова';
-  if (result.paused) return 'ожидает';
-  if (result.partial || result.status === 'partial') return 'partial';
-  if ((ctx.verdict.fatal && !ctx.isPermanentBlock) || ctx.retryBudgetExhausted) return 'провал_фатальный';
+/**
+ * EXECUTOR-SUCCESS-CLASSIFIER (2026-11-17):
+ * Failure markers in task results that distinguish "process exited 0" from "task succeeded".
+ * Incident: task id=56 reported "файл не найден" / "file not found" but was marked 'готова'
+ * because dsh exited with code 0 (workflow success ≠ task success).
+ *
+ * Checks for:
+ * 1. Empty result (empty string, whitespace, default empty placeholder).
+ * 2. Stub-only reports (TODO, TBD, WIP, заглушка, etc.).
+ * 3. Failure markers: 'file not found', 'does not exist', 'cannot', 'no such file' (and Russian equivalents).
+ *
+ * Conservative criterion: when in doubt (e.g. substantial report with explicit PASS/OK verdict
+ * or positive completion indicators where a marker is cited as test context/negative test),
+ * preserve success and record analysis.
+ */
+// SUCCESS-CLASSIFIER-b:
+const FAILURE_MARKERS = [ // SUCCESS-CLASSIFIER-b:
+  "file not found", // SUCCESS-CLASSIFIER-b:
+  "does not exist", // SUCCESS-CLASSIFIER-b:
+  "no such file", // SUCCESS-CLASSIFIER-b:
+  "файл не найден", // SUCCESS-CLASSIFIER-b:
+  "не существует", // SUCCESS-CLASSIFIER-b:
+  "нет такого файла", // SUCCESS-CLASSIFIER-b:
+]; // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+function isStubOnlyReport(text) { // SUCCESS-CLASSIFIER-b:
+  if (!text || typeof text !== "string") return true; // SUCCESS-CLASSIFIER-b:
+  const trimmed = text.trim(); // SUCCESS-CLASSIFIER-b:
+  if (trimmed === "" || trimmed === "(агент ничего не ответил)") return true; // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  // Strip markdown headings, horizontal rules, and formatting/punctuation // SUCCESS-CLASSIFIER-b:
+  const cleaned = trimmed // SUCCESS-CLASSIFIER-b:
+    .replace(/^#+\s+.*$/gm, "") // SUCCESS-CLASSIFIER-b:
+    .replace(/^[-*_]{3,}$/gm, "") // SUCCESS-CLASSIFIER-b:
+    .replace(/[`*_\-#>:.,;!?()[\]]/g, " ") // SUCCESS-CLASSIFIER-b:
+    .trim(); // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  if (cleaned === "") return true; // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  // Check if remaining tokens are purely stub placeholders // SUCCESS-CLASSIFIER-b:
+  const stubTokens = /^(?:todo|tbd|wip|fixme|stub|placeholder|not implemented(?:\s+yet)?|не реализовано|заглушка|черновик|пусто|none|null|n\/a|\s)+$/i; // SUCCESS-CLASSIFIER-b:
+  return stubTokens.test(cleaned); // SUCCESS-CLASSIFIER-b:
+} // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+function checkResultFailureMarkers(resultText) { // SUCCESS-CLASSIFIER-b:
+  // 1. Пустой result (empty or whitespace only) // SUCCESS-CLASSIFIER-b:
+  if (!resultText || typeof resultText !== "string" || !resultText.trim() || resultText.trim() === "(агент ничего не ответил)" || resultText.startsWith("empty:")) { // SUCCESS-CLASSIFIER-b:
+    return { isFailure: true, reason: "empty result", category: "task_defect", status: "провал" }; // SUCCESS-CLASSIFIER-b:
+  } // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  const trimmed = resultText.trim(); // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  // 2. Отчёт только из заглушек // SUCCESS-CLASSIFIER-b:
+  if (isStubOnlyReport(trimmed)) { // SUCCESS-CLASSIFIER-b:
+    return { isFailure: true, reason: "stub-only report", category: "task_defect", status: "провал" }; // SUCCESS-CLASSIFIER-b:
+  } // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  // 3. Маркеры провала в первых 200 символах: 'file not found', 'no such file', 'does not exist' // SUCCESS-CLASSIFIER-b:
+  // (A bare word such as "cannot" does not trigger) // SUCCESS-CLASSIFIER-b:
+  const first200 = trimmed.slice(0, 200); // SUCCESS-CLASSIFIER-b:
+  const markerPatterns = [ // SUCCESS-CLASSIFIER-b:
+    { name: "file not found", regex: /\bfile not found\b/i }, // SUCCESS-CLASSIFIER-b:
+    { name: "does not exist", regex: /\bdoes not exist\b/i }, // SUCCESS-CLASSIFIER-b:
+    { name: "no such file", regex: /\bno such file(?:\s+or\s+directory)?\b/i }, // SUCCESS-CLASSIFIER-b:
+    { name: "файл не найден", regex: /(?<![a-zA-Z0-9а-яА-ЯёЁ])файл\s+не\s+найден[а-я]*(?![a-zA-Z0-9а-яА-ЯёЁ])/iu }, // SUCCESS-CLASSIFIER-b:
+    { name: "не существует", regex: /(?<![a-zA-Z0-9а-яА-ЯёЁ])не\s+существует(?![a-zA-Z0-9а-яА-ЯёЁ])/iu }, // SUCCESS-CLASSIFIER-b:
+    { name: "нет такого файла", regex: /(?<![a-zA-Z0-9а-яА-ЯёЁ])нет\s+такого\s+файла(?![a-zA-Z0-9а-яА-ЯёЁ])/iu }, // SUCCESS-CLASSIFIER-b:
+  ]; // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  let matched = null; // SUCCESS-CLASSIFIER-b:
+  for (const item of markerPatterns) { // SUCCESS-CLASSIFIER-b:
+    if (item.regex.test(first200)) { // SUCCESS-CLASSIFIER-b:
+      matched = item.name; // SUCCESS-CLASSIFIER-b:
+      break; // SUCCESS-CLASSIFIER-b:
+    } // SUCCESS-CLASSIFIER-b:
+  } // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  if (matched) { // SUCCESS-CLASSIFIER-b:
+    // Explicit pass/completion indicators // SUCCESS-CLASSIFIER-b:
+    const hasExplicitPass = /^(?:вердикт|verdict|итог|status):\s*(?:pass|success|готова|принята|ок|ok)(?![a-zA-Z0-9а-яА-ЯёЁ])/imu.test(trimmed) // SUCCESS-CLASSIFIER-b:
+      || /\b(?:VERDICT:\s*PASS|ИТОГ:\s*ГОТОВО|OK:\s*done)\b/i.test(trimmed); // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+    const hasCompletionWords = /(?<![a-zA-Z0-9а-яА-ЯёЁ])(?:успешно|выполнено|completed\s+successfully|all\s+tests\s+pass(?:ed)?)(?![a-zA-Z0-9а-яА-ЯёЁ])/iu.test(trimmed); // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+    // Conservative criterion: when in doubt (substantial report with explicit pass or completion words // SUCCESS-CLASSIFIER-b:
+    // and no explicit failure verdict), keep previous behavior. // SUCCESS-CLASSIFIER-b:
+    if (trimmed.length >= 200 && (hasExplicitPass || hasCompletionWords)) { // SUCCESS-CLASSIFIER-b:
+      console.log(`[${new Date().toISOString()}] SUCCESS-CLASSIFIER: marker '${matched}' detected, but report has substance (${trimmed.length} chars) and completion indicators - conservatively preserving success`); // SUCCESS-CLASSIFIER-b:
+      return { isFailure: false, reason: null, category: null }; // SUCCESS-CLASSIFIER-b:
+    } // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+    // Otherwise classify as 'провал' (do NOT introduce 'нужна_помощь') // SUCCESS-CLASSIFIER-b:
+    return { isFailure: true, reason: `failure marker '${matched}'`, category: "task_defect", status: "провал" }; // SUCCESS-CLASSIFIER-b:
+  } // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+  return { isFailure: false, reason: null, category: null }; // SUCCESS-CLASSIFIER-b:
+} // SUCCESS-CLASSIFIER-b:
+ // SUCCESS-CLASSIFIER-b:
+function taskVerdictFromResult(result, ctx) { // SUCCESS-CLASSIFIER-b:
+  // SUCCESS-CLASSIFIER-b: evaluate failure markers in result message // SUCCESS-CLASSIFIER-b:
+  const failureCheck = result ? checkResultFailureMarkers(result.message) : { isFailure: true, reason: "empty result", status: "провал" }; // SUCCESS-CLASSIFIER-b:
+  // SUCCESS-CLASSIFIER-b: override success to failure if failure markers detected // SUCCESS-CLASSIFIER-b:
+  if (result && result.success && failureCheck.isFailure) { // SUCCESS-CLASSIFIER-b:
+    console.log(`[${new Date().toISOString()}] taskVerdictFromResult: success=true overridden to failure (${failureCheck.reason})`); // SUCCESS-CLASSIFIER-b:
+    if ((ctx && ctx.verdict && ctx.verdict.fatal && !ctx.isPermanentBlock) || (ctx && ctx.retryBudgetExhausted)) return 'провал_фатальный'; // SUCCESS-CLASSIFIER-b:
+    return 'провал'; // SUCCESS-CLASSIFIER-b:
+  } // SUCCESS-CLASSIFIER-b:
+  if (result && result.success) return 'готова';
+  if (result && result.paused) return 'ожидает';
+  if (result && (result.partial || result.status === 'partial')) return 'partial';
+  if (result && (result.status === 'нужна_помощь' || result.needsHelp)) return 'нужна_помощь';
+  if ((ctx && ctx.verdict && ctx.verdict.fatal && !ctx.isPermanentBlock) || (ctx && ctx.retryBudgetExhausted)) return 'провал_фатальный';
   return 'провал';
 }
 
@@ -1731,7 +1838,6 @@ async function run() {
     console.log(`[${new Date().toISOString()}] JOINT: task ${taskId} paused for founder participation - doWork skipped`);
     return;
   }
-
 
   // MANIFEST-PREFLIGHT, 2026-11-11: declarations first, work second. The check
   // sits here - AFTER the claim (so the row is ours to fail) and BEFORE triage
@@ -1862,8 +1968,16 @@ async function run() {
   // so a task waiting for a decision is never re-picked while it waits.
   let gateOutcome = null;
   if (result.success) {
-    const staged = stageTaskArtifacts(task.text, preWorkSha, result.message);
-    if (!staged.ok) {
+    const failureCheck = checkResultFailureMarkers(result.message); // SUCCESS-CLASSIFIER-b:
+    if (failureCheck.isFailure) { // SUCCESS-CLASSIFIER-b:
+      console.log(`[${new Date().toISOString()}] SUCCESS-CLASSIFIER: stage skipped because report contains failure markers (${failureCheck.reason}) - classifying as ${failureCheck.status}`); // SUCCESS-CLASSIFIER-b:
+      result.success = false; // SUCCESS-CLASSIFIER-b:
+      result.category = failureCheck.category || "task_defect"; // SUCCESS-CLASSIFIER-b:
+      result.failureReason = failureCheck.reason; // SUCCESS-CLASSIFIER-b:
+      if (failureCheck.status) result.status = failureCheck.status; // SUCCESS-CLASSIFIER-b:
+    } else { // SUCCESS-CLASSIFIER-b:
+      const staged = stageTaskArtifacts(task.text, preWorkSha, result.message);
+      if (!staged.ok) {
       // COMMIT-VERIFICATION: name the real reason. Until 2026-11-09 every push
       // failure read "Artifact push to origin failed: <the agent's own last
       // sentence>", which is how "Committed. Task complete." became the
@@ -1898,11 +2012,11 @@ async function run() {
             if (!prevMeta || typeof prevMeta !== "object") prevMeta = {};
             await client.execute({
               sql: 'UPDATE tasks SET metadata = ? WHERE id = ?',
-              args: [JSON.stringify({ ...prevMeta, pending_branch: pendingRef, target_branch: target }), taskId],
+              args: [JSON.stringify({ ...prevMeta, pending_branch: writtenRef, target_branch: target }), taskId],
             });
-            log(`task ${taskId} metadata: pending_branch=${pendingRef}, target_branch=${target} (merge-pending.yml selects on these)`);
+            log(`task ${taskId} metadata: pending_branch=${writtenRef}, target_branch=${target} (merge-pending.yml selects on these)`);
           } catch (metaErr) {
-            log(`PENDING-BRANCH-UNRECORDED: metadata not saved for task ${taskId} (${redactSecrets(metaErr.message)}) - the work IS on origin/${pendingRef}, but the workflow cannot find it by row; merge it by hand`);
+            log(`PENDING-BRANCH-UNRECORDED: metadata not saved for task ${taskId} (${redactSecrets(metaErr.message)}) - the work IS on origin/${writtenRef}, but the workflow cannot find it by row; merge it by hand`);
           }
         }
       } else {
@@ -1931,6 +2045,54 @@ async function run() {
         console.log(`[${new Date().toISOString()}] acceptance-gate: task ${taskId} is now '${ACCEPT_WAITING_STATUS}' - commit ${String(staged.stagedSha || "").slice(0, 8)} on ${staged.branch} is local only; it goes to origin when the row says '${ACCEPT_ACCEPTED_STATUS}'`);
         if (task.creator_id) {
           await notifyTelegram(task.creator_id, `Задача ${taskId} ждёт приёмки: коммит ${String(staged.stagedSha || "").slice(0, 8)} готов локально (${staged.branch}) и не отправлен. Ответьте «принята» или «отклонена» (до ${ACCEPTANCE_WINDOW_MINUTES} минут).`);
+        // REVIEW-ROLES-ONE-MECHANISM (2026-11-25, task REVIEW-ROLES-ONE-MECHANISM):
+        // Local-Cloud Parity — the cloud queue DELIVERS the report to the dsh agent
+        // exactly like the local one (queue.sh's QUEUE_REVIEW_DELIVERY block) and
+        // never calls a role itself. Same option name, same packet shape, same
+        // location convention (<workdir>/docs/decisions.d/<ID>-review-packet.md).
+        // Off by default: without QUEUE_REVIEW_DELIVERY=1 this does nothing and the
+        // pass is unchanged; the Telegram notification above is untouched by design.
+        // The agent that reads the packet calls the expert subagent
+        // (docs/roles/expert.md, clean context), writes the verdict to
+        // docs/decisions.d/<ID>-expert.md, and 'return' goes back to the executor
+        // in the dialogue — three rounds without 'accept' is an escalation to the
+        // founder, not a task failure, and no role moves the status of the row.
+        // Rationale: docs/decisions.d/REVIEW-ROLES-ONE-MECHANISM.md.
+        if (process.env.QUEUE_REVIEW_DELIVERY === "1") {
+          try {
+            const packetDir = path.join(WORKDIR, "docs", "decisions.d");
+            const packetPath = path.join(packetDir, taskId + "-review-packet.md");
+            mkdirSync(packetDir, { recursive: true });
+            const lines = [
+              "# Review packet: " + taskId,
+              "",
+              "Delivered by the cloud queue (QUEUE_REVIEW_DELIVERY=1) to the dsh agent. The AGENT calls the",
+              "expert subagent with this packet (docs/roles/expert.md, clean context) and writes the verdict",
+              "to docs/decisions.d/" + taskId + "-expert.md. The queue does not call the role; 'return' goes back to",
+              "the executor in the dialogue, three rounds without 'accept' is an escalation to the founder,",
+              "and no role moves the status of the row.",
+              "",
+              "=== BRIEF (task.text) ===",
+              String(task.text || ""),
+              "",
+              "=== EXECUTOR REPORT (result.message) ===",
+              String(result.message || ""),
+              "",
+              "=== LOCAL COMMIT (awaiting the founder's acceptance) ===",
+              "branch: " + String(staged.branch || "") + "; sha: " + String(staged.stagedSha || "").slice(0, 8) + "; source: " + String(staged.source || ""),
+              "",
+              "=== STATUS ===",
+              ACCEPT_WAITING_STATUS + " - no role moves the status of the row; the acceptance decision stays with the founder.",
+              "",
+            ];
+            writeFileSync(packetPath, redactSecrets(lines.join("\n")));
+            console.log("[" + new Date().toISOString() + "] review-delivery: packet delivered to the dsh agent -> " + packetPath);
+          } catch (packetErr) {
+            // A failed packet write must never fail a pass whose work already
+            // succeeded: the telegram delivery still stands.
+            console.log("[" + new Date().toISOString() + "] review-delivery: packet NOT written (" + redactSecrets(String(packetErr.message)) + ") - the pass continues");
+          }
+        }
         }
         // B2 (founder's brief 2026-11-23, incident 193-202): the pass NO LONGER
         // waits for an acceptance decision. An in-pass timer parked the whole
@@ -1996,6 +2158,8 @@ async function run() {
           // docs/DECISIONS.md, PENDING-BRANCH-MERGE).
           const pendingRef = pendingBranchName(taskId);
           const preserved = await pushPendingBranch(taskId, WORKDIR);
+          // B3: record the ref that was actually written, not the one we hoped for.
+          const writtenRef = getLastPendingBranchRef() || pendingRef;
           result.success = false;
           result.message = `ACCEPTANCE-GATE OVERDUE: ${outcome.reason}. Локальный коммит ${String(staged.stagedSha || "").slice(0, 8)} на ${staged.branch} НЕ откатывался. ${preserved ? `Сохранён в origin/${pendingRef} (${String(preserved).slice(0, 8)}, проверено на origin) - рабочая ветка ${staged.branch} не тронута. Слияние: см. docs/DECISIONS.md, PENDING-BRANCH-MERGE.` : `СОХРАНИТЬ НЕ УДАЛОСЬ: ${lastArtifactPushReason || "pending push did not complete"} - раннер эфемерный, коммит умирает вместе с прогоном.`} Файлы коммита: ${(staged.manifest || []).slice(0, 10).join(", ") || "(см. лог)"}${(staged.manifest || []).length > 10 ? ", ..." : ""}. Требуется решение основателя. Agent's own report was: ${result.message}`;
           console.log(`[${new Date().toISOString()}] acceptance-gate: task ${taskId} is now '${ACCEPT_OVERDUE_STATUS}' - commit ${String(staged.stagedSha || "").slice(0, 8)} on ${staged.branch} kept, ${preserved ? `preserved in origin/${pendingRef}, the working branch untouched` : "NOT preserved (the pending push failed)"}, not rolled back`);
@@ -2012,11 +2176,11 @@ async function run() {
               if (!prevMeta || typeof prevMeta !== "object") prevMeta = {};
               await client.execute({
                 sql: 'UPDATE tasks SET metadata = ? WHERE id = ?',
-                args: [JSON.stringify({ ...prevMeta, pending_branch: pendingRef, target_branch: staged.branch }), taskId],
+                args: [JSON.stringify({ ...prevMeta, pending_branch: writtenRef, target_branch: staged.branch }), taskId],
               });
-              log(`task ${taskId} metadata: pending_branch=${pendingRef}, target_branch=${staged.branch} (merge-pending.yml selects on these)`);
+              log(`task ${taskId} metadata: pending_branch=${writtenRef}, target_branch=${staged.branch} (merge-pending.yml selects on these)`);
             } catch (metaErr) {
-              log(`PENDING-BRANCH-UNRECORDED: metadata not saved for task ${taskId} (${redactSecrets(metaErr.message)}) - the work IS on origin/${pendingRef}, but the workflow cannot find it by row; merge it by hand`);
+              log(`PENDING-BRANCH-UNRECORDED: metadata not saved for task ${taskId} (${redactSecrets(metaErr.message)}) - the work IS on origin/${writtenRef}, but the workflow cannot find it by row; merge it by hand`);
             }
           }
         } else {
@@ -2029,6 +2193,7 @@ async function run() {
         }
         gateOutcome.waitedMs = outcome.waitedMs;
       }
+    }
     }
   }
 
@@ -2159,18 +2324,19 @@ async function run() {
   }
 
   // Ensure correct tree completion when jobs are completed or resumed
-  if (status === 'готова') {
-    try {
-      const treeRes = await checkTreeCompletion(taskId, task, client);
-      if (treeRes && treeRes.treeComplete) {
-        console.log(`[${new Date().toISOString()}] TREE_COMPLETION: tree finished successfully for parent ${treeRes.parentId} (${treeRes.completedSiblings}/${treeRes.totalSiblings} subtasks done)`);
-        if (task.creator_id && treeRes.parentId) {
-          await notifyTelegram(task.creator_id, `Дерево задач завершено: родительская задача ${treeRes.parentId} готова`);
-        }
+  // Call checkTreeCompletion for all terminal statuses so parent can be updated
+  // based on all children's statuses (not just when a child succeeds).
+  // The function internally handles both parent and child tasks appropriately.
+  try {
+    const treeRes = await checkTreeCompletion(taskId, task, client);
+    if (treeRes && treeRes.treeComplete) {
+      console.log(`[${new Date().toISOString()}] TREE_COMPLETION: tree finished successfully for parent ${treeRes.parentId} (${treeRes.completedSiblings}/${treeRes.totalSiblings} subtasks done)`);
+      if (task.creator_id && treeRes.parentId) {
+        await notifyTelegram(task.creator_id, `Дерево задач завершено: родительская задача ${treeRes.parentId} готова`);
       }
-    } catch (treeErr) {
-      console.log(`[${new Date().toISOString()}] TREE_COMPLETION: check error: ${redactSecrets(treeErr.message)}`);
     }
+  } catch (treeErr) {
+    console.log(`[${new Date().toISOString()}] TREE_COMPLETION: check error: ${redactSecrets(treeErr.message)}`);
   }
 
   // Notify via Telegram to creator.
@@ -2892,7 +3058,8 @@ async function pushTaskArtifacts(taskText, preWorkSha, resultText) {
 // verdict path.
 function gateVerdict(gateOutcome, result) {
   if (!gateOutcome) return null;
-  if (gateOutcome.outcome === ACCEPT_ACCEPTED_STATUS && result && result.success) return 'готова';
+  const failureCheck = (result && typeof result.message === "string") ? checkResultFailureMarkers(result.message) : { isFailure: false }; // SUCCESS-CLASSIFIER-b:
+  if (gateOutcome.outcome === ACCEPT_ACCEPTED_STATUS && result && result.success && !failureCheck.isFailure) return 'готова'; // SUCCESS-CLASSIFIER-b:
   if (gateOutcome.outcome === "timeout") return ACCEPT_OVERDUE_STATUS;
   // 2026-11-11: an unlawful agent commit is preserved rather than rolled back,
   // so it needs its own state too - the same one the overdue window uses,
@@ -2945,6 +3112,381 @@ async function waitForAcceptance(taskId, opts = {}) {
     }
     await sleep(pollMs);
   }
+}
+
+// ---------------------------------------------------------------------------
+// TG-ACCEPTANCE-GATE (2026-11): Telegram acceptance gate & rejection replies
+// ---------------------------------------------------------------------------
+const FOUNDER_CHAT_ID = "1568126";
+
+/**
+ * State tracking for pending rejections awaiting founder's reply.
+ * When reject:{taskId} is clicked or triggered, pending_rejection stores
+ * { taskId, messageId, timestamp } so subsequent message updates with
+ * matching reply_to_message_id can update Turso and return the task to 'ожидает'.
+ */
+let pending_rejection = null;
+const pendingRejections = new Map();
+
+function setPendingRejection(taskId, messageId) {
+  const tId = String(taskId);
+  const mId = messageId != null ? Number(messageId) : null;
+  const state = { taskId: tId, messageId: mId, timestamp: Date.now() };
+  pending_rejection = state;
+  if (mId != null) {
+    pendingRejections.set(mId, state);
+  }
+  return state;
+}
+
+function clearPendingRejection(messageIdOrTaskId = null) {
+  if (messageIdOrTaskId != null) {
+    const num = Number(messageIdOrTaskId);
+    if (!isNaN(num) && pendingRejections.has(num)) {
+      pendingRejections.delete(num);
+    }
+    for (const [mId, state] of pendingRejections.entries()) {
+      if (state.taskId === String(messageIdOrTaskId)) {
+        pendingRejections.delete(mId);
+      }
+    }
+    if (pending_rejection && (pending_rejection.messageId === num || pending_rejection.taskId === String(messageIdOrTaskId))) {
+      pending_rejection = null;
+    }
+  } else {
+    pending_rejection = null;
+    pendingRejections.clear();
+  }
+}
+
+function getPendingRejection(messageId = null) {
+  if (messageId != null) {
+    const num = Number(messageId);
+    if (!isNaN(num) && pendingRejections.has(num)) {
+      return pendingRejections.get(num);
+    }
+    if (pending_rejection && pending_rejection.messageId === num) {
+      return pending_rejection;
+    }
+    return null;
+  }
+  return pending_rejection;
+}
+
+/**
+ * TG-ACCEPTANCE-GATE-c: Handle callback_query updates for accept and reject actions.
+ *
+ * Parses callback_data starting with 'accept:' or 'reject:'.
+ * Extracts task_id.
+ * Verifies chat_id == 1568126 (founderChatId).
+ * For accept: calls Turso UPDATE tasks SET status='готова' WHERE id=task_id (idempotent).
+ * For reject: stores pending rejection state (task_id, message_id) to await reply.
+ * Answers callback query via Telegram Bot API answerCallbackQuery.
+ *
+ * @param {object} updateOrCq - Telegram Update or CallbackQuery object
+ * @param {object} [opts]
+ * @param {import("@libsql/client").Client} [opts.db] - DB client
+ * @param {string|number} [opts.taskId] - Fallback taskId
+ * @param {string|number} [opts.founderChatId] - Authorized chat_id (default "1568126")
+ * @param {string} [opts.botToken] - Telegram bot token
+ * @param {Function} [opts.fetch] - Fetch implementation (default fetch)
+ * @param {number} [opts.promptMessageId] - Fallback message_id
+ * @returns {Promise<{handled: boolean, action?: 'accept'|'reject', outcome?: string, taskId?: string, messageId?: number, reason?: string}>}
+ */
+async function handleCallbackQuery(updateOrCq, opts = {}) {
+  const cq = updateOrCq?.callback_query || updateOrCq;
+  if (!cq || typeof cq !== "object") {
+    return { handled: false, reason: "invalid_callback_query" };
+  }
+
+  // Verify chat_id == 1568126 (founderChatId) or from.id == 1568126
+  const founderChatId = String(opts.founderChatId || FOUNDER_CHAT_ID);
+  const cqFromId = cq.from?.id != null ? String(cq.from.id) : null;
+  const cqChatId = cq.message?.chat?.id != null ? String(cq.message.chat.id) : cqFromId;
+
+  if (cqChatId !== founderChatId && cqFromId !== founderChatId) {
+    console.log(`[${new Date().toISOString()}] handleCallbackQuery: unauthorized callback_query (chat_id=${cqChatId}, from_id=${cqFromId}, expected ${founderChatId})`);
+    return { handled: false, reason: "unauthorized_chat_id", chatId: cqChatId, fromId: cqFromId };
+  }
+
+  // Parse callback_data starting with 'accept:' or 'reject:'
+  const dataStr = String(cq.data || "").trim();
+  const isAccept = dataStr.startsWith("accept:");
+  const isReject = dataStr.startsWith("reject:");
+
+  if (!isAccept && !isReject) {
+    return { handled: false, reason: "unknown_callback_data", data: dataStr };
+  }
+
+  // Extract task_id
+  const prefix = isAccept ? "accept:" : "reject:";
+  const extractedId = dataStr.slice(prefix.length).trim();
+  const targetId = extractedId || (opts.taskId != null ? String(opts.taskId) : "");
+
+  if (!targetId) {
+    return { handled: false, reason: "missing_task_id", data: dataStr };
+  }
+
+  const db = opts.db || client;
+  const botToken = opts.botToken || process.env.TELEGRAM_BOT_TOKEN;
+  const fetchFn = opts.fetch || fetch;
+
+  if (isAccept) {
+    // For accept: call Turso UPDATE tasks SET status='готова' WHERE id=task_id (idempotent)
+    await db.execute({
+      sql: "UPDATE tasks SET status = 'готова' WHERE id = ?",
+      args: [String(targetId)]
+    });
+
+    if (botToken && cq.id) {
+      try {
+        await fetchFn(`https://api.telegram.org/bot${botToken}/answerCallbackQuery`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ callback_query_id: cq.id, text: "✅ Задача принята" })
+        });
+      } catch (err) {
+        console.log(`[${new Date().toISOString()}] handleCallbackQuery: failed to answerCallbackQuery for accept: ${err?.message || err}`);
+      }
+    }
+
+    console.log(`[${new Date().toISOString()}] handleCallbackQuery: task ${targetId} updated to status='готова' (accepted via callback_query)`);
+    return {
+      handled: true,
+      action: "accept",
+      outcome: ACCEPT_ACCEPTED_STATUS,
+      taskId: String(targetId)
+    };
+  }
+
+  if (isReject) {
+    // For reject: store pending rejection state (task_id, message_id) to await reply
+    const cqMsgId = cq.message?.message_id != null ? Number(cq.message.message_id) : (opts.promptMessageId != null ? Number(opts.promptMessageId) : null);
+    setPendingRejection(targetId, cqMsgId);
+
+    if (botToken && cq.id) {
+      try {
+        await fetchFn(`https://api.telegram.org/bot${botToken}/answerCallbackQuery`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            callback_query_id: cq.id,
+            text: "❌ Задача отклонена. Напишите замечания ответом на сообщение."
+          })
+        });
+      } catch (err) {
+        console.log(`[${new Date().toISOString()}] handleCallbackQuery: failed to answerCallbackQuery for reject: ${err?.message || err}`);
+      }
+    }
+
+    console.log(`[${new Date().toISOString()}] handleCallbackQuery: pending rejection set for task ${targetId}, message_id ${cqMsgId} (awaiting reply)`);
+    return {
+      handled: true,
+      action: "reject",
+      taskId: String(targetId),
+      messageId: cqMsgId
+    };
+  }
+
+  return { handled: false, reason: "unhandled" };
+}
+
+/**
+ * TG-ACCEPTANCE-GATE-d: Handle message updates where reply_to_message_id matches
+ * a pending rejection message_id.
+ *
+ * Verifies chat_id == 1568126 (founderChatId).
+ * Extracts reply text, writes to task result field:
+ * UPDATE tasks SET status='ожидает', result=reply_text WHERE id=task_id
+ * Clears pending rejection state.
+ *
+ * @param {object} updateOrMessage - Telegram Update or Message object
+ * @param {object} [opts]
+ * @param {import("@libsql/client").Client} [opts.db] - DB client
+ * @param {string|number} [opts.taskId] - Optional fallback taskId
+ * @param {string|number} [opts.founderChatId] - Authorized chat_id (default "1568126")
+ * @param {number} [opts.pendingRejectionMessageId] - Expected message_id
+ * @returns {Promise<{handled: boolean, outcome?: string, status?: string, taskId?: string, result?: string, replyText?: string, replyToMessageId?: number, reason?: string}>}
+ */
+async function handleRejectReply(updateOrMessage, opts = {}) {
+  const msg = updateOrMessage?.message || updateOrMessage;
+  if (!msg || typeof msg !== "object") {
+    return { handled: false, reason: "invalid_message" };
+  }
+
+  // Extract reply_to_message_id from Message structure
+  const reply_to_message_id = msg.reply_to_message?.message_id != null
+    ? Number(msg.reply_to_message.message_id)
+    : (msg.reply_to_message_id != null ? Number(msg.reply_to_message_id) : null);
+
+  if (!reply_to_message_id) {
+    return { handled: false, reason: "no reply_to_message_id" };
+  }
+
+  // Verify chat_id == 1568126 (or from.id == 1568126)
+  const founderChatId = String(opts.founderChatId || FOUNDER_CHAT_ID);
+  const chatId = msg.chat?.id != null ? String(msg.chat.id) : null;
+  const fromId = msg.from?.id != null ? String(msg.from.id) : null;
+  if (chatId !== founderChatId && fromId !== founderChatId) {
+    console.log(`[${new Date().toISOString()}] handleRejectReply: unauthorized message (chat_id=${chatId}, from_id=${fromId}, expected ${founderChatId})`);
+    return { handled: false, reason: "unauthorized_chat_id", chatId, fromId };
+  }
+
+  // Match reply_to_message_id with pending rejection message_id
+  let rejection = getPendingRejection(reply_to_message_id);
+  if (!rejection && opts.pendingRejectionMessageId && Number(opts.pendingRejectionMessageId) === reply_to_message_id) {
+    rejection = { taskId: opts.taskId != null ? String(opts.taskId) : null, messageId: reply_to_message_id };
+  }
+  if (!rejection && opts.pending_rejection) {
+    const pMsgId = Number(opts.pending_rejection.messageId || opts.pending_rejection.message_id);
+    if (pMsgId === reply_to_message_id || !pMsgId) {
+      rejection = {
+        taskId: String(opts.pending_rejection.taskId || opts.pending_rejection.task_id || opts.taskId || ""),
+        messageId: reply_to_message_id,
+      };
+    }
+  }
+  if (!rejection && pending_rejection) {
+    if (!pending_rejection.messageId || pending_rejection.messageId === reply_to_message_id) {
+      rejection = pending_rejection;
+    }
+  }
+  if (!rejection && opts.taskId) {
+    rejection = { taskId: String(opts.taskId), messageId: reply_to_message_id };
+  }
+
+  if (!rejection || !rejection.taskId) {
+    return {
+      handled: false,
+      reason: "reply_to_message_id does not match pending rejection message_id",
+      replyToMessageId: reply_to_message_id,
+    };
+  }
+
+  // Extract reply text
+  const reply_text = typeof msg.text === "string" ? msg.text : (msg.caption || "");
+  const taskId = String(rejection.taskId);
+  const db = opts.db || client;
+
+  // UPDATE tasks SET status='ожидает', result=reply_text WHERE id=task_id
+  await db.execute({
+    sql: "UPDATE tasks SET status = 'ожидает', result = ? WHERE id = ?",
+    args: [reply_text, taskId]
+  });
+
+  // Clear pending rejection state
+  clearPendingRejection(reply_to_message_id);
+  if (taskId) clearPendingRejection(taskId);
+  pending_rejection = null;
+  if (typeof opts.clearPendingRejection === "function") {
+    opts.clearPendingRejection();
+  }
+
+  console.log(`[${new Date().toISOString()}] handleRejectReply: task ${taskId} updated to status='ожидает', result written (${reply_text.length} chars). Pending rejection state cleared.`);
+
+  return {
+    handled: true,
+    outcome: ACCEPT_REJECTED_STATUS,
+    status: 'ожидает',
+    taskId,
+    result: reply_text,
+    replyText: reply_text,
+    replyToMessageId: reply_to_message_id,
+  };
+}
+
+/**
+ * Unified Telegram update poller for acceptance gate (Approach B).
+ * Polls Telegram Bot API getUpdates with allowed_updates: ["message", "callback_query"].
+ * Handles callback_query (accept:id / reject:id) and reject replies (reply_to_message_id).
+ */
+async function pollAcceptanceUpdates(taskId, promptMessageId, opts = {}) {
+  const botToken = opts.botToken || process.env.TELEGRAM_BOT_TOKEN;
+  const founderChatId = String(opts.founderChatId || FOUNDER_CHAT_ID);
+  const deadlineMs = opts.deadlineMs == null ? ACCEPTANCE_WAIT_MS : opts.deadlineMs;
+  const pollIntervalMs = opts.pollIntervalMs || 3000;
+  const sleep = opts.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const fetchFn = opts.fetch || fetch;
+  const db = opts.db || client;
+  const started = Date.now();
+  let offset = opts.initialOffset || 0;
+  const currentPromptId = promptMessageId ? Number(promptMessageId) : null;
+
+  while (Date.now() - started < deadlineMs) {
+    let res;
+    try {
+      res = await fetchFn(`https://api.telegram.org/bot${botToken}/getUpdates`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          offset,
+          timeout: 20,
+          allowed_updates: ["message", "callback_query"]
+        })
+      });
+    } catch {
+      await sleep(pollIntervalMs);
+      continue;
+    }
+
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      await sleep(pollIntervalMs);
+      continue;
+    }
+
+    if (!data || !data.ok || !Array.isArray(data.result)) {
+      await sleep(pollIntervalMs);
+      continue;
+    }
+
+    for (const update of data.result) {
+      offset = update.update_id + 1;
+
+      // 1. callback_query handling (TG-ACCEPTANCE-GATE-c)
+      if (update.callback_query) {
+        const cqRes = await handleCallbackQuery(update.callback_query, {
+          db,
+          taskId,
+          founderChatId,
+          botToken,
+          fetch: fetchFn,
+          promptMessageId: currentPromptId
+        });
+        if (cqRes && cqRes.handled) {
+          if (cqRes.action === "accept") {
+            return { outcome: ACCEPT_ACCEPTED_STATUS, waitedMs: Date.now() - started };
+          }
+          // For reject: pending rejection state is now stored via setPendingRejection.
+          // Continue polling to receive founder's reply message with feedback.
+        }
+      }
+
+      // 2. message update with reply_to_message_id (TG-ACCEPTANCE-GATE-d)
+      if (update.message) {
+        const replyRes = await handleRejectReply(update.message, {
+          db,
+          taskId,
+          founderChatId,
+          pendingRejectionMessageId: currentPromptId
+        });
+        if (replyRes && replyRes.handled) {
+          return {
+            outcome: ACCEPT_REJECTED_STATUS,
+            status: "ожидает",
+            result: replyRes.replyText,
+            reason: replyRes.replyText,
+            waitedMs: Date.now() - started
+          };
+        }
+      }
+    }
+    await sleep(pollIntervalMs);
+  }
+
+  return { outcome: "timeout", waitedMs: Date.now() - started, reason: "acceptance window expired" };
 }
 
 // Roll the work tree back to where this pass started. Tracks nothing: the
@@ -3167,13 +3709,10 @@ const PROVIDER_CONFIG = {
   // workflow's settings.yaml google entry - the dsh --patch overlay (line
   // 473) selects the model from HERE, so code and yaml must agree.
   google: { baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/", apiKeyEnv: "GOOGLE_API_KEY", models: ["gemini-3.8-flash"] },
-  // 2026-10-07: baseURL переведён на OpenAI-совместимый endpoint Vertex
-  // (/endpoints/openapi), потому что код ниже склеивает к нему
-  // /chat/completions. Native путь /publishers/google/models/ не подходит.
-  // model обновлена на gemini-3.8-flash (1.5-pro мертва, 404). location
-  // по умолчанию global — Gemini 3.x на региональных endpoint'ах не
-  // находят эти модели.
-  vertex: { baseURL: "https://${VERTEX_LOCATION:-global}-aiplatform.googleapis.com/v1/projects/${VERTEX_PROJECT_ID}/locations/${VERTEX_LOCATION:-global}/endpoints/openapi", apiKeyEnv: "VERTEX_ACCESS_TOKEN", models: ["gemini-3.8-flash"] },
+  // VERTEX-REMOVED 2026-11-18: провайдер vertex удалён из PROVIDER_CONFIG
+  // (решение владельца: Vertex даёт основной расход). Резолвер
+  // resolveVertexBaseURL ниже оставлен - его зовут только тесты,
+  // конфигурация до него больше не доходит.
   openrouter: {
     api: 'openai-completions',
     baseURL: 'https://openrouter.ai/api/v1',
@@ -3363,6 +3902,104 @@ const ATTEMPT_TIMEOUT_MINUTES = 20;
 
 function truncate(s) {
   return s.length > MAX_OUTPUT ? `${s.slice(0, MAX_OUTPUT)}\n… (обрезано)` : s;
+}
+
+// EXECUTOR-ERROR-TRUNCATION (2026-11-18): a provider error is NOT one line,
+// and it is not self-explanatory either. Five places used to cut the real
+// message to its first line via splitting on newline, so the log kept only
+// `capacity-shaped failure on groq (dsh exited 1: dsh: reasoning:)` and the
+// actual cause - HTTP 413, a mid-stream abort, a TPM sentence - was gone.
+// The third observability defect in the same contour in one week (after
+// CAPACITY_RE not matching RATE_LIMIT, and a report without usage), and all
+// three are the same class: an error treated as if it were always one line.
+//
+// One helper now builds the same three pieces everywhere, so the
+// grep-friendly first line survives AND the full text does:
+//   errorFirstLine()       - the unchanged header line people already grep
+//   errorContextLine()     - what used to be lost with the body: provider
+//                            status code (when the output carries one), dsh
+//                            exit code, provider/model pair
+//   truncateErrorText()    - bounded by ERROR_MAX_LINES / ERROR_MAX_CHARS
+//                            (whichever hits first) with an EXPLICIT
+//                            `truncated, N lines total / M bytes` marker, so
+//                            a cut is provable instead of a silent [0]
+// Observability only: none of this feeds fallback/rotation decisions.
+const ERROR_MAX_LINES = 20;
+const ERROR_MAX_CHARS = 500;
+
+// First line of a provider error, trimmed - the one that gets grepped.
+function errorFirstLine(msg) {
+  const text = String(msg ?? "");
+  const nl = text.indexOf("\n");
+  return (nl === -1 ? text : text.slice(0, nl)).trim();
+}
+
+// HTTP status a provider put in its own output, when it put one there.
+// Deliberately label-anchored (`HTTP 413`, `status code: 429`, `413 Payload
+// Too Large`): a bare 3-digit regex would happily read a token count or a
+// port number as a status.
+function providerHttpStatus(msgText) {
+  const t = String(msgText ?? "");
+  const named = t.match(/\b(4\d{2}|5\d{2})\s*(?:Payload Too Large|Too Many Requests|Service Unavailable|Internal Server Error|Bad Gateway|Gateway Timeout)/i);
+  if (named) return named[1];
+  const labelled = t.match(/\b(?:HTTP|status|status_?code|code|error|response)\s*(?:code)?\s*[:=]?\s*["']?\s*(4\d{2}|5\d{2})\b/i);
+  if (labelled) return labelled[1];
+  return null;
+}
+
+// dsh's exit code for the failed attempt, from the error object if it carries
+// one, otherwise from the `dsh exited N:` prefix the message itself starts with.
+function providerExitCode(err, msgText) {
+  const candidates = [
+    err?.context?.exitCode,
+    err?.exitCode,
+    err?.cause?.exitCode,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "number" && Number.isFinite(c)) return c;
+  }
+  const m = String(msgText ?? "").match(/\bexited\s+(\d+)\b/);
+  if (m) return Number(m[1]);
+  return null;
+}
+
+// The one-line provenance record that used to be dropped with the body.
+function errorContextLine({ err, msg, provider, model }) {
+  const text = String(msg ?? "");
+  const http = providerHttpStatus(text);
+  const exit = providerExitCode(err, text);
+  const target = provider ? `${provider}${model ? `/${model}` : ""}` : (model || "?");
+  return `[error-context] provider=${target} exit=${exit === null ? "?" : exit} http=${http === null ? "?" : http}`;
+}
+
+// Bounded full text: first 20 lines OR first 500 chars (whichever comes
+// first), closed with an explicit truncation marker naming the real size.
+function truncateErrorText(msg) {
+  const text = String(msg ?? "");
+  if (text === "") return "(empty error text)";
+  const allLines = text.split("\n");
+  const totalLines = allLines.length;
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  let kept = allLines.slice(0, ERROR_MAX_LINES).join("\n");
+  let charCapped = false;
+  if (kept.length > ERROR_MAX_CHARS) {
+    kept = kept.slice(0, ERROR_MAX_CHARS);
+    charCapped = true;
+  }
+  if (!charCapped && totalLines <= ERROR_MAX_LINES) return kept;
+  return `${kept}\n… (truncated, ${totalLines} lines total / ${totalBytes} bytes)`;
+}
+
+// The whole three-part error record: line 1 is the header people already grep
+// for (identical shape to the pre-fix `код X: <first line>`), line 2 is the
+// provenance, line 3+ is the bounded full text.
+function providerErrorLogLines({ code, err, msg, provider, model }) {
+  const text = String(msg ?? "");
+  return [
+    `код ${code}: ${errorFirstLine(text)}`,
+    errorContextLine({ err, msg: text, provider, model }),
+    truncateErrorText(text),
+  ].join("\n");
 }
 
 // Same guard as poller.mjs (2026-08-30): a raw HTML error page from a
@@ -3798,10 +4435,25 @@ const TASK_STATUSES = {
   // retry budget is spent. Terminal for the SIB cascade, unretryable by
   // the dispatcher - and visibly distinct from a retryable 'провал'.
   FAILED_FATAL: "провал_фатальный",
+  NEEDS_HELP: "нужна_помощь",
   PARTIAL: "partial",
   LOOP: "loop",
   PROGRESS: "progress",
+  // EXECUTOR-CANCEL-COMMAND, 2026-11-XX: 'отменена' has been writable since
+  // blockDependentSiblings (cascade), but it had no name here - one more
+  // string literal scattered through the file. It is a DELIBERATE withdrawal
+  // by a human, which is why it gets a constant and not a reuse of COMPLETED:
+  // a cancelled task is neither done nor failed.
+  CANCELLED: "отменена",
 };
+
+/**
+ * EXECUTOR-CANCEL-COMMAND: the one status the cancel command and the cascade
+ * both write, named once. Both writers put this value in the status column and
+ * differ only in blocked_reason (cascade records the dead predecessor, a human
+ * cancel clears it) - that difference is what sibling-parser.mjs reads.
+ */
+const CANCELLED_STATUS = TASK_STATUSES.CANCELLED;
 
 /**
  * RETRY-BUDGET, 2026-11-06 (founder brief: transient vs fatal).
@@ -3846,7 +4498,7 @@ const RETRYABLE_CATEGORIES = new Set(["auth", "capacity", "timeout", "service"])
 const TRANSIENT_ERROR_RE = /ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|socket hang up|connection reset|connection refused|bad gateway|too many requests|rate limit|quota|overloaded|service unavailable|timed? out|timeout|HTTP Error 5\d\d|HTTP Error 40[19]|\b40[19]\b|\b4[23]9\b|invalid api key|invalid_api_key|unauthorized/i;
 
 // The task's own defect - retrying cannot repair a brief.
-const FATAL_ERROR_RE = /invalid model|not a valid model|unknown model|model not found|NO_ADAPTER|syntax error|unexpected token|unexpected end of|parse error|malformed|cannot find module|MODULE_NOT_FOUND|is not defined|impossible_as_written/i;
+const FATAL_ERROR_RE = /invalid model|not a valid model|unknown model|model not found|NO_ADAPTER|syntax error|unexpected token|unexpected end of|parse error|malformed|cannot find module|MODULE_NOT_FOUND|is not defined|impossible_as_written|file not found|does not exist|no such file|файл не найден|не существует|нет такого файла/i;
 
 /**
  * Decides what a failed attempt MEANS: retryable, fatal, or no verdict.
@@ -3958,7 +4610,9 @@ function isRetryableFailureTask(task) {
 }
 
 function classifyFailure(result) {
-  if (!result || result.success) return { retryable: false, fatal: false, reason: "no_failure" };
+  if (!result) return { retryable: false, fatal: false, reason: "no_failure" }; // SUCCESS-CLASSIFIER-b:
+  const failureCheck = (result && typeof result.message === "string" && result.message.trim()) ? checkResultFailureMarkers(result.message) : { isFailure: false }; // SUCCESS-CLASSIFIER-b:
+  if (result.success && !failureCheck.isFailure) return { retryable: false, fatal: false, reason: "no_failure" }; // SUCCESS-CLASSIFIER-b:
   // A founder-fixable block is NEITHER of my verdicts. It keeps its own
   // orthogonal signal (blocked_reason, "what must happen first") on a plain
   // 'провал', exactly as the blocked_reason refactor designed it - folding
@@ -3969,6 +4623,9 @@ function classifyFailure(result) {
     return { retryable: false, fatal: false, reason: "permanent_blocker_hint" };
   }
   const msg = String(result.message || "");
+  if (result.failureReason || failureCheck.isFailure) {
+    return { retryable: false, fatal: true, reason: result.failureReason || failureCheck.reason || "task_defect" };
+  }
   // A task-defect signature outranks category: an unclassifiable-looking
   // error whose text names a syntax or model problem is not a hiccup.
   if (FATAL_ERROR_RE.test(msg)) return { retryable: false, fatal: true, reason: "task_defect" };
@@ -3987,6 +4644,17 @@ function classifyFailure(result) {
 // AUTO-LOWER-ON-STALE (cloud): automatic priority lowering for stale escalations
 const ESCALATION_STALE_HOURS = Number(process.env.ESCALATION_STALE_HOURS) || 24;
 const ESCALATION_MAX_LOWER = Number(process.env.ESCALATION_MAX_LOWER) || 3;
+
+/**
+ * Returns current configurable escalation parameters, reading environment
+ * overrides on demand with defaults ESCALATION_STALE_HOURS=24 and ESCALATION_MAX_LOWER=3.
+ */
+function getEscalationConfig() {
+  return {
+    staleHours: Number(process.env.ESCALATION_STALE_HOURS) || ESCALATION_STALE_HOURS,
+    maxLower: Number(process.env.ESCALATION_MAX_LOWER) || ESCALATION_MAX_LOWER,
+  };
+}
 
 const EXECUTION_EVENTS = {
   PROGRESS: "progress",
@@ -4291,6 +4959,19 @@ function detectStuckTask(task, options = {}) {
     if (match) {
       iterations = parseInt(match[1], 10);
     }
+  }
+  // EXECUTOR-CANCEL-COMMAND-b, 2026-11-18 (критерий 2 - ретрай-статистика):
+  // 'отменена' - намеренно снятая задача, а не ретрай и не цикл. Счётчики
+  // выше (iteration_count / retry_count / attempts / текстовые маркеры)
+  // описывают, сколько раз задача ПЫТАЛАСЬ работать; отменённая задача этих
+  // попыток себе больше не стоит, и её старое число ничего не значит для
+  // метрики застреваний. До этой правки строка в 'отменена' с retry_count 3+
+  // читалась как stuck_task (alert в chat_alerts + пропуск диспетчера), то
+  // есть отмена ЗАСЧИТЫВАЛАСЬ как повторный сбой - ровно то, чего критерий
+  // требует не делать. Возврат stuck:false только для этого статуса: 'loop'/
+  // 'stuck' и порог итераций работают как прежде.
+  if (task?.status === CANCELLED_STATUS) {
+    return { stuck: false, reason: `task is '${CANCELLED_STATUS}' - a deliberate withdrawal, not a retry/loop count`, iterationCount: iterations };
   }
   if (task?.status === "loop" || task?.status === "stuck") {
     return { stuck: true, reason: `Task marked with status ${task.status}`, iterationCount: iterations };
@@ -4650,7 +5331,18 @@ async function doWork(text, task) {
       const sanitized = rawBody ? sanitizeModelText(rawBody) : "";
       const isGarbage = rawBody !== "" && sanitized !== rawBody;
       const body = rawBody ? sanitized : "(агент ничего не ответил)";
-      const ok = !isGarbage && rawBody !== "";
+      const failureCheck = checkResultFailureMarkers(body); // SUCCESS-CLASSIFIER-b:
+      const ok = !isGarbage && rawBody !== "" && !failureCheck.isFailure; // SUCCESS-CLASSIFIER-b:
+      if (!ok && failureCheck.isFailure) { // SUCCESS-CLASSIFIER-b:
+        console.log(`[${timestamp}] SUCCESS-CLASSIFIER: model returned exit 0 but report contains failure markers (${failureCheck.reason}) - classifying as ${failureCheck.status}`); // SUCCESS-CLASSIFIER-b:
+        return { // SUCCESS-CLASSIFIER-b:
+          success: false, // SUCCESS-CLASSIFIER-b:
+          message: truncate(body), // SUCCESS-CLASSIFIER-b:
+          category: failureCheck.category || "task_defect", // SUCCESS-CLASSIFIER-b:
+          failureReason: failureCheck.reason, // SUCCESS-CLASSIFIER-b:
+          status: failureCheck.status || TASK_STATUSES.FAILED, // SUCCESS-CLASSIFIER-b:
+        }; // SUCCESS-CLASSIFIER-b:
+      } // SUCCESS-CLASSIFIER-b:
       return { success: ok, message: truncate(ok ? body : `empty: ${body}`) };
     } catch (err) {
       lastErr = err;
@@ -4727,7 +5419,11 @@ async function doWork(text, task) {
       if (dshError?.errorCode === "CONTEXT_WINDOW_EXCEEDED" || dshError?.action === "fail") {
         console.log(`[${new Date().toISOString()}] structured error.code=${dshError.errorCode} on ${provider} -> action: fail (immediate failure, no rotation)`);
         const diag = await diagnose(text, attemptLog).catch(() => null);
-        const base = `код ${dshError.errorCode || err.code || structuredErr.code || "?"}: ${msg.split("\n")[0]}`;
+        // EXECUTOR-ERROR-TRUNCATION: full bounded error text, not its first line.
+        const base = providerErrorLogLines({
+          code: dshError.errorCode || err.code || structuredErr.code || "?",
+          err, msg, provider, model,
+        });
         return {
           success: false,
           message: truncate(diag ? `${base}\n\n${diag.line}` : base),
@@ -4775,7 +5471,11 @@ async function doWork(text, task) {
       // Fallback for unparsed legacy output: text regex parsing (CAPACITY_RE)
       if (!CAPACITY_RE.test(msg)) {
         const diag = await diagnose(text, attemptLog).catch(() => null);
-        const base = `код ${err.code ?? structuredErr.code ?? "?"}: ${msg.split("\n")[0]}`;
+        // EXECUTOR-ERROR-TRUNCATION: full bounded error text, not its first line.
+        const base = providerErrorLogLines({
+          code: err.code ?? structuredErr.code ?? "?",
+          err, msg, provider, model,
+        });
         return {
           success: false,
           message: truncate(diag ? `${base}\n\n${diag.line}` : base),
@@ -4785,7 +5485,11 @@ async function doWork(text, task) {
       }
       const fromLabel = `${provider}/${model}`;
       if (!advanceTarget()) break;
-      console.log(`[${new Date().toISOString()}] capacity-shaped failure on ${fromLabel} (${msg.split("\n")[0]}) - switching to ${provider}/${PROVIDER_CONFIG[provider]?.models?.[modelIdx] || "?"}`);
+      // EXECUTOR-ERROR-TRUNCATION: the greppable one-line header is unchanged;
+      // the full bounded error text (plus exit code / http status / target)
+      // now follows on its own lines instead of being cut away.
+      console.log(`[${new Date().toISOString()}] capacity-shaped failure on ${fromLabel} (${errorFirstLine(msg)}) - switching to ${provider}/${PROVIDER_CONFIG[provider]?.models?.[modelIdx] || "?"}`);
+      console.log(`[${new Date().toISOString()}] capacity-shaped failure on ${fromLabel} - full provider error (was cut to its first line until EXECUTOR-ERROR-TRUNCATION)\n${errorContextLine({ err, msg, provider, model })}\n${truncateErrorText(msg)}`);
     }
   }
   // Все провайдеры исчерпаны
@@ -4844,7 +5548,7 @@ async function doWork(text, task) {
       paused: true,
       pausedUntil,
       provider,
-      message: truncate(`ПАУЗА (провайдер спит): ${provider}${lastModel ? `/${lastModel}` : ""} исчерпал дневной лимит (429, X-RateLimit-Remaining: 0${dailyLimit.resetIso ? `, сброс квоты ${dailyLimit.resetIso}` : ""}). ${pauseReason}. Задача возвращена в 'ожидает' и будет повторена${pausedUntil ? ` не раньше ${pausedUntil}` : ""}. Последняя ошибка: ${msg.split("\n")[0]}`),
+      message: truncate(`ПАУЗА (провайдер спит): ${provider}${lastModel ? `/${lastModel}` : ""} исчерпал дневной лимит (429, X-RateLimit-Remaining: 0${dailyLimit.resetIso ? `, сброс квоты ${dailyLimit.resetIso}` : ""}). ${pauseReason}. Задача возвращена в 'ожидает' и будет повторена${pausedUntil ? ` не раньше ${pausedUntil}` : ""}. Последняя ошибка: ${errorFirstLine(msg)}\n${errorContextLine({ err: lastErr, msg, provider, model: lastModel })}\n${truncateErrorText(msg)}`),
       error: createStructuredError(lastErr, {
         provider,
         model: lastModel,
@@ -4894,7 +5598,11 @@ async function doWork(text, task) {
     allProvidersExhausted: true,
     taskId: task?.id,
   });
-  const base = `код ${lastErr?.code ?? structuredLastErr.code ?? "?"}: ${msg.split("\n")[0]}`;
+  // EXECUTOR-ERROR-TRUNCATION: full bounded error text, not its first line.
+  const base = providerErrorLogLines({
+    code: lastErr?.code ?? structuredLastErr.code ?? "?",
+    err: lastErr, msg, provider, model: lastModel,
+  });
   return {
     success: false,
     message: truncate(diag ? `${base}\n\n${diag.line}` : base),
@@ -5329,8 +6037,6 @@ function hasJointMarker(text) {
     .some((line) => /^\s*#{1,6}\s/.test(line) && line.includes("[JOINT]"));
 }
 
-
-
 const TRIAGE_PROMPT = `Задача ниже написана как ОДНА единица работы для агента, но выглядит большой или упоминает несколько разных файлов/шагов. Оцени честно: это реально одна связная единица, или несколько независимых шагов, каждый из которых можно сделать и проверить отдельно?
 
 Целевой размер каждой подзадачи - то, что один вызов модели может реально выполнить без превышения лимита провайдера по токенам (ориентир - несколько тысяч токенов на весь промпт, не десятки тысяч).
@@ -5606,7 +6312,14 @@ export {
   checkoutTaskBranch,
   taskVerdictFromResult,
   getLastArtifactPushReason,
+  getLastPendingBranchRef,
   releaseStuckTaskAfterCrash,
+  // EXECUTOR-CANCEL-COMMAND: the human-facing cancel command (argv parsing,
+  // the idempotent status write, the read-back confirmation).
+  cancelTask,
+  cancelCommand,
+  parseCancelArgs,
+  CANCELLED_STATUS,
   pushTaskArtifacts,
   stageTaskArtifacts,
   pushAcceptedArtifacts,
@@ -5622,6 +6335,16 @@ export {
   JOB_CAP_MINUTES,
   ACCEPTANCE_WINDOW_MINUTES,
   waitForAcceptance,
+  // TG-ACCEPTANCE-GATE: Telegram acceptance gate & rejection replies
+  FOUNDER_CHAT_ID,
+  pending_rejection,
+  pendingRejections,
+  setPendingRejection,
+  clearPendingRejection,
+  getPendingRejection,
+  handleCallbackQuery,
+  handleRejectReply,
+  pollAcceptanceUpdates,
   rollbackLocalWork,
   readTaskStatus,
   briefTitle,
@@ -5671,6 +6394,23 @@ export {
   smokeCheckProfile,
   verifyDshTreeHomogeneity,
   verifyBootstrap,
+  // Escalation & Auto-lower config
+  ESCALATION_STALE_HOURS,
+  ESCALATION_MAX_LOWER,
+  getEscalationConfig,
+  // EXECUTOR-SUCCESS-CLASSIFIER failure markers and checks // SUCCESS-CLASSIFIER-b:
+  FAILURE_MARKERS, // SUCCESS-CLASSIFIER-b:
+  checkResultFailureMarkers, // SUCCESS-CLASSIFIER-b:
+  isStubOnlyReport, // SUCCESS-CLASSIFIER-b:
+  // EXECUTOR-ERROR-TRUNCATION helpers
+  ERROR_MAX_LINES,
+  ERROR_MAX_CHARS,
+  errorFirstLine,
+  errorContextLine,
+  truncateErrorText,
+  providerErrorLogLines,
+  providerHttpStatus,
+  providerExitCode,
 };
 
 /**
@@ -5701,21 +6441,227 @@ async function releaseStuckTaskAfterCrash(taskId, err) {
   process.exit(1);
 }
 
-if (process.argv[1] && process.argv[1].endsWith('executor.mjs')) {
-  const crashGuardWrapped = async () => {
-    // Re-read at throw time, not at call time: the guard is cleared the moment
-    // a verdict is recorded, so a task whose outcome was already written is
-    // never released a second time.
-    try {
-      return await run();
-    } catch (err) {
-      if (activeTaskIdForCrashGuard !== null) {
-        await releaseStuckTaskAfterCrash(activeTaskIdForCrashGuard, err);
-        return;
-      }
-      console.error(redactSecrets(err?.stack || err?.message || err));
-      process.exit(1);
-    }
+/**
+ * EXECUTOR-CANCEL-COMMAND, 2026-11-XX: the `cancel <id>` command.
+ *
+ * The status 'отменена' existed in this file since blockDependentSiblings
+ * (a890396) started writing it for the order-blocked tail of a sibling chain,
+ * but nothing could SET it on request - a task could only ever become
+ * 'отменена' as a consequence of a predecessor dying. The founder (Plexus's
+ * request, 2026-11-03: «нужна команда отмены задач») asked for the action
+ * itself: a human names an id and the row becomes 'отменена'.
+ *
+ * Deliberate shape decisions, each with its reason:
+ *
+ * 1. IDEMPOTENT, NOT AN ERROR. A second `cancel` of an already-cancelled id
+ *    prints "уже отменена" and exits 0. The alternative (a backfill error)
+ *    would make the honest retry of a command whose effect is already true
+ *    look like a failure, and a founder re-running a command because the
+ *    first run's output scrolled away would get a non-zero exit for nothing.
+ *    Exit 0 is safe here precisely because the command is a state setter:
+ *    "the row is 'отменена'" is true after both runs.
+ *
+ * 2. blocked_reason IS CLEARED. The sibling-order guard distinguishes a
+ *    deliberate withdrawal from a cascade cancellation by exactly this column
+ *    (sibling-parser.mjs, makeSiblingOrderOk): a clean 'отменена' lets the
+ *    successor run, while an 'отменена' that carries a blocked_reason naming a
+ *    dead predecessor keeps the successor waiting (the chain is broken, not
+ *    skipped). A human cancel is the first kind. Leaving a stale
+ *    founder-fixable block on a withdrawn row would keep the successor parked
+ *    for a reason that no longer exists - the row is withdrawn, so there is
+ *    nothing left to fix.
+ *
+ * 3. READ BACK, DON'T ASSUME. Turso is the source of truth: after the UPDATE
+ *    the row is SELECTed again and the command only reports success when that
+ *    read really says 'отменена'. A rowsAffected>0 is not proof.
+ *
+ * 4. STATUS ONLY, NO DELETE. No row is removed, no text/result is rewritten
+ *    (the earlier cloud attempt, task 168, appended "[CANCELLED]" to result -
+ *    that is a second write this command does not need).
+ *
+ * @param {number|string} taskId - the task id to cancel
+ * @param {object} [opts]
+ * @param {import("@libsql/client").Client} [opts.db] - DB client (tests)
+ * @returns {Promise<{ok: boolean, code: string, id: string, message: string,
+ *   previousStatus?: string, verifiedStatus?: string}>}
+ */
+async function cancelTask(taskId, opts = {}) {
+  const db = opts.db || client;
+  const id = String(taskId);
+  // Credentials first: without them the client silently falls back to
+  // file::memory: (loadTursoCredentials), and "task not found" would then be
+  // a lie about a database that was never opened.
+  if (tursoCreds.url === "file::memory:") {
+    return {
+      ok: false,
+      code: "NO-DATABASE",
+      id,
+      message: `CANCEL: задача ${id} не отменена - Turso credentials не заданы (TURSO_DATABASE_URL/TURSO_AUTH_TOKEN), команда не открывала реальную базу`,
+    };
+  }
+
+  const before = await db.execute({
+    sql: "SELECT id, status, blocked_reason FROM tasks WHERE id = ?",
+    args: [id],
+  });
+  const row = before.rows && before.rows[0];
+  if (!row) {
+    return {
+      ok: false,
+      code: "NOT-FOUND",
+      id,
+      message: `CANCEL: задачи ${id} нет в Turso - отменять нечего (строка не удалена и не создана)`,
+    };
+  }
+
+  // Idempotency (decision 1): the requested state already holds.
+  if (String(row.status) === CANCELLED_STATUS) {
+    return {
+      ok: true,
+      code: "ALREADY-CANCELLED",
+      id,
+      previousStatus: CANCELLED_STATUS,
+      verifiedStatus: CANCELLED_STATUS,
+      message: `CANCEL: задача ${id} уже '${CANCELLED_STATUS}' - повторный cancel не ошибка (выход 0)`,
+    };
+  }
+
+  // A row currently owned by an in-flight pass will be overwritten by that
+  // pass's own verdict write. The cancel still stands (the founder asked for
+  // it), but silence here would be a lie about ordering.
+  const runningWarning = String(row.status) === TASK_STATUSES.RUNNING
+    ? `\nCANCEL: внимание - задача ${id} была в статусе 'выполняется': если проход ещё жив, его итоговая запись перезапишет этот статус`
+    : "";
+
+  const upd = await db.execute({
+    sql: "UPDATE tasks SET status = ?, blocked_reason = NULL WHERE id = ?",
+    args: [CANCELLED_STATUS, id],
+  });
+  if (!upd.rowsAffected || upd.rowsAffected < 1) {
+    return {
+      ok: false,
+      code: "NOT-UPDATED",
+      id,
+      previousStatus: String(row.status),
+      message: `CANCEL: задача ${id} не обновлена (UPDATE затронул 0 строк) - статус остаётся '${row.status}'`,
+    };
+  }
+
+  // Read back (decision 3): Turso, not this process, decides the outcome.
+  const after = await db.execute({
+    sql: "SELECT id, status, blocked_reason FROM tasks WHERE id = ?",
+    args: [id],
+  });
+  const confirmed = after.rows && after.rows[0];
+  if (!confirmed || String(confirmed.status) !== CANCELLED_STATUS) {
+    return {
+      ok: false,
+      code: "READBACK-MISMATCH",
+      id,
+      previousStatus: String(row.status),
+      verifiedStatus: confirmed ? String(confirmed.status) : "",
+      message: `CANCEL: задача ${id} - UPDATE прошёл, но обратное чтение дало '${confirmed ? confirmed.status : "<нет строки>"}' вместо '${CANCELLED_STATUS}': статус НЕ подтверждён`,
+    };
+  }
+
+  return {
+    ok: true,
+    code: "CANCELLED",
+    id,
+    previousStatus: String(row.status),
+    verifiedStatus: String(confirmed.status),
+    message: `CANCEL: задача ${id}: '${row.status}' -> '${CANCELLED_STATUS}' (подтверждено обратным чтением строки из Turso, запись не удалена)${runningWarning}`,
   };
-  crashGuardWrapped();
+}
+
+/** Usage line for the CLI entry, kept next to the parser it explains. */
+const CANCEL_USAGE = [
+  "использование:",
+  "  node scripts/executor.mjs                 - один проход очереди (обычный путь воркфлоу, TASK_ID из окружения)",
+  "  node scripts/executor.mjs cancel <id>     - перевести задачу <id> в статус 'отменена' (идемпотентно)",
+  "  node scripts/executor.mjs help            - эта справка",
+].join("\n");
+
+/**
+ * Pure argv parser for the cancel command, split out of cancelCommand so the
+ * contract (exactly one positive-integer id, no flags, no extra words) is
+ * testable without a database.
+ *
+ * @param {string[]} argv - everything after the word "cancel"
+ * @returns {{ok: true, id: string} | {ok: false, reason: string}}
+ */
+function parseCancelArgs(argv) {
+  if (argv.length !== 1) {
+    return { ok: false, reason: `нужен ровно один аргумент - id задачи (получено ${argv.length})` };
+  }
+  const raw = String(argv[0]).trim();
+  if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+    return { ok: false, reason: `'${raw}' не id задачи (ожидалось целое число > 0)` };
+  }
+  return { ok: true, id: raw };
+}
+
+/**
+ * CLI front-end for cancelTask: parses argv, prints the result, sets the exit
+ * code. Unknown arguments are rejected instead of being ignored, so a typo
+ * ("cancel 12 34", "cancell 12") can never silently start a full queue pass.
+ *
+ * @param {string[]} argv - process.argv.slice(3), i.e. everything after "cancel"
+ * @returns {Promise<void>}
+ */
+async function cancelCommand(argv) {
+  const parsed = parseCancelArgs(argv);
+  if (!parsed.ok) {
+    console.log(`CANCEL: ${parsed.reason}\n${CANCEL_USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const res = await cancelTask(parsed.id);
+    console.log(res.message);
+    process.exitCode = res.ok ? 0 : 1;
+  } catch (err) {
+    // Errors go through redactSecrets: a libsql error string can carry the
+    // database URL, and the URL is not a secret but the token never belongs
+    // in a log (AGENTS.md, маскирование секретов).
+    console.error(`CANCEL: задача ${parsed.id}: ошибка - ${redactSecrets(err?.message || String(err))}`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && process.argv[1].endsWith('executor.mjs')) {
+  // EXECUTOR-CANCEL-COMMAND, 2026-11-XX: a human/Plexus-facing subcommand,
+  // parsed BEFORE the pass. The workflow invokes this script with no
+  // arguments (`run: node scripts/executor.mjs` in .github/workflows/
+  // executor.yml) and the dispatcher raises tasks through
+  // `gh workflow run executor.yml -f taskId=<id>`, so argv is EMPTY on every
+  // automated path: dispatching on it cannot change the queue's own behavior,
+  // it only adds a door that was missing.
+  const cliArgs = process.argv.slice(2);
+  const first = String(cliArgs[0] || "").trim().toLowerCase();
+  if (cliArgs.length === 0) {
+    const crashGuardWrapped = async () => {
+      // Re-read at throw time, not at call time: the guard is cleared the moment
+      // a verdict is recorded, so a task whose outcome was already written is
+      // never released a second time.
+      try {
+        return await run();
+      } catch (err) {
+        if (activeTaskIdForCrashGuard !== null) {
+          await releaseStuckTaskAfterCrash(activeTaskIdForCrashGuard, err);
+          return;
+        }
+        console.error(redactSecrets(err?.stack || err?.message || err));
+        process.exit(1);
+      }
+    };
+    crashGuardWrapped();
+  } else if (first === "cancel") {
+    cancelCommand(cliArgs.slice(1));
+  } else if (first === "help" || first === "--help" || first === "-h") {
+    console.log(CANCEL_USAGE);
+  } else {
+    console.log(`executor.mjs: неизвестная команда '${cliArgs[0]}'\n${CANCEL_USAGE}`);
+    process.exitCode = 2;
+  }
 }
