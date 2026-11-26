@@ -2087,6 +2087,22 @@ async function run() {
             ];
             writeFileSync(packetPath, redactSecrets(lines.join("\n")));
             console.log("[" + new Date().toISOString() + "] review-delivery: packet delivered to the dsh agent -> " + packetPath);
+            // PARITY-FIRST (2026-11-26), CHAT-NOTIFICATIONS-PARITY: a file on
+            // disk is not a signal - nothing wakes up to read it. The local queue now
+            // sends the founder the report AND the packet path in Telegram
+            // (queue.sh "PARITY: отчёт о задаче отправлен основателю"); the cloud
+            // mirrors that here, so both contours carry the same wake-up under the
+            // same option name. Same channel as every other founder message from
+            // this contour (notifyTelegram), no second channel, and a failure
+            // here never fails a pass whose work already succeeded.
+            try {
+              await notifyTelegram(
+                task.creator_id,
+                `Задача ${taskId}: пакет отчёта записан — docs/decisions.d/${taskId}-review-packet.md. Эксперта зовёт агент (dsh), не очередь; вердикт — docs/decisions.d/${taskId}-expert.md`
+              );
+            } catch (wakeErr) {
+              console.log("[" + new Date().toISOString() + "] review-delivery: wake-up notify failed (" + redactSecrets(String(wakeErr && wakeErr.message ? wakeErr.message : wakeErr)) + ")");
+            }
           } catch (packetErr) {
             // A failed packet write must never fail a pass whose work already
             // succeeded: the telegram delivery still stands.
