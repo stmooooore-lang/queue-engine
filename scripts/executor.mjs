@@ -2098,7 +2098,11 @@ async function run() {
             try {
               await notifyTelegram(
                 task.creator_id,
-                `Задача ${taskId}: пакет отчёта записан — docs/decisions.d/${taskId}-review-packet.md. Эксперта зовёт агент (dsh), не очередь; вердикт — docs/decisions.d/${taskId}-expert.md`
+                // 2026-11-26 PARITY-FIRST (expert finding 10): the path used
+                // to be hardcoded relative, so with WORKDIR !== "." the
+                // message named a path that does not resolve where it is
+                // read. The computed absolute packetPath is used now.
+                `Задача ${taskId}: пакет отчёта записан — ${packetPath}. Эксперта зовёт агент (dsh), не очередь; вердикт — docs/decisions.d/${taskId}-expert.md`
               );
             } catch (wakeErr) {
               console.log("[" + new Date().toISOString() + "] review-delivery: wake-up notify failed (" + redactSecrets(String(wakeErr && wakeErr.message ? wakeErr.message : wakeErr)) + ")");
