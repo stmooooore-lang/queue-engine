@@ -2009,6 +2009,55 @@ async function run() {
       // failure read "Artifact push to origin failed: <the agent's own last
       // sentence>", which is how "Committed. Task complete." became the
       // result of tasks that committed nothing (167, 171, 173).
+      // HEAD-OF-LINE (Plexus defect 3 / D, 2026-11-29): a pre-check failure
+      // whose cause is the WORKTREE STATE, not the run, used to write the row
+      // back with nothing delaying it - and DISPATCH_SELECT_SQL orders by
+      // id ASC, so the next pass took the SAME smallest row again while three
+      // real rows behind it never got a chance (measured today: half an hour).
+      //
+      // Critic's three revisions (docs/review/D-critic-context.md, 2026-11-29,
+      // verdict needs revision) are built in, not promised:
+      //  (1) CLASS BOUNDARY: only a reason that BEGINS with the worktree-state
+      //      text, and never a preservation. The violation reason
+      //      ("...moved HEAD, but HEAD is detached...") also contains "HEAD is
+      //      detached", so a loose regex would have handed a manifest
+      //      violation (AGENT-PUSHED-OUTSIDE-MANIFEST, "do not touch": it must
+      //      stay a violation) a deferred retry. Anchored at string start, a
+      //      different sentence can't match - and staged.preserve is the
+      //      executor's own statement that this is a violation to preserve.
+      //  (2) BUDGET: a defer is NOT free, it costs a full run, so it has the
+      //      same shape as the retry budget ('провал' gets retry_count < 3) -
+      //      head_of_line_defer_count, cap 3, then the normal failure write.
+      //  (3) PARITY: the same idea as the local contour's QUEUE-CIRCLE budget
+      //      (queue.sh: defer_to_tail + circle_defer_left) - a bounded number
+      //      of moves, then the founder's queue, not an endless re-pick.
+      const headOfLineClass = !staged.preserve
+        && /^(no artifacts: the work tree is dirty|no artifacts: .*MANIFEST matched no existing file)/i.test(String(staged.reason || ""));
+      if (headOfLineClass) {
+      let deferCount = 0;
+      try {
+        try {
+          const rows = await client.execute({
+            sql: "SELECT CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) ELSE 0 END AS n FROM tasks WHERE id = ?",
+            args: [taskId],
+          });
+          deferCount = Number(rows.rows?.[0]?.n ?? 0) || 0;
+        } catch { deferCount = 0; }
+        if (deferCount >= 3) {
+          console.log(`[${new Date().toISOString()}] dispatch: HEAD-OF-LINE budget spent (${deferCount}) for ${taskId} - the normal failure write takes over`);
+        } else {
+        await client.execute({
+          sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'), '$.head_of_line_defer_count', COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) + 1) WHERE id = ?",
+          args: [new Date(Date.now() + 15 * 60 * 1000).toISOString(), `HEAD-OF-LINE DEFER (${deferCount + 1}/3): ${staged.reason}`, taskId],
+        });
+          console.log(`[${new Date().toISOString()}] dispatch: HEAD-OF-LINE defer ${taskId} (${deferCount + 1}/3) by 15 min - ${staged.reason}`);
+          process.exitCode = 0;
+          return;
+        }
+      } catch (deferErr) {
+        console.log(`[${new Date().toISOString()}] dispatch: defer failed ${redactSecrets(deferErr.message)} - falling through to the failure write`);
+      }
+      }
       result.success = false;
       if (staged.preserve) {
         // 2026-11-11 (founder's brief): an unlawful agent commit is PRESERVED,
