@@ -2174,10 +2174,10 @@ async function run() {
             try {
               await notifyTelegram(
                 task.creator_id,
-                // 2026-11-26 PARITY-FIRST (expert finding 10): the path used
-                // to be hardcoded relative, so with WORKDIR !== "." the
-                // message named a path that does not resolve where it is
-                // read. The computed absolute packetPath is used now.
+                // Revision (expert finding 10): the path used to be hardcoded
+                // relative, so with WORKDIR !== "." the message named a path that
+                // does not resolve where it is read. The computed absolute
+                // packetPath is used now.
                 `Задача ${taskId}: пакет отчёта записан — ${packetPath}. Эксперта зовёт агент (dsh), не очередь; вердикт — docs/decisions.d/${taskId}-expert.md`
               );
             } catch (wakeErr) {
@@ -2203,6 +2203,37 @@ async function run() {
         // in a batch (accepted -> push, rejected -> rollback, silence -> keep
         // the row): no in-pass call produces those outcomes any more, and
         // waitForAcceptance stays as the decision reader for that future step.
+        // A + E (Plexus 2026-11-29, defects 1-2 of that report): the commit used
+        // to live ONLY in the ephemeral workdir from here until the acceptance
+        // window expired an hour later - tasks 1000012 and 1000013 finished
+        // successfully and their commits were 404 on origin and absent from
+        // every clone: the work died with the runner. The window gates the
+        // VERDICT, not the existence of the artifact. So the run's own commit
+        // is preserved to THIS TASK'S OWN pending ref (pushPendingBranch, the
+        // unique-ref recovery included - never the target branch) the moment
+        // staging succeeds, and E checks reachability before the row is parked:
+        // if the remote's own ref does not point at our sha (404), parking the
+        // row would claim a wait that does not exist, so it is a run failure
+        // and travels the ordinary failure write, not 'ждёт_приёмки'.
+        const durable = await pushPendingBranch(taskId, WORKDIR);
+        const durableRef = getLastPendingBranchRef() || pendingBranchName(taskId);
+        const durableLanded = durable && commitReachedOrigin(durableRef, WORKDIR);
+        if (!durableLanded) {
+          result.success = false;
+          lastArtifactPushReason = `ARTIFACT-NOT-DURABLE (E): commit ${String(staged.stagedSha || "").slice(0, 8)} is not reachable on origin ` +
+            `(refs/heads/${durableRef}) - parking the row as '${ACCEPT_WAITING_STATUS}' would claim a wait that does not exist`;
+          console.log(`[${new Date().toISOString()}] push: FAILED - ${lastArtifactPushReason}`);
+          return { ok: false, reason: lastArtifactPushReason };
+        }
+        console.log(`[${new Date().toISOString()}] push: durable - ${String(durable).slice(0, 8)} on origin/${durableRef}, ` +
+          `the row can be parked now and the window gates only the verdict`);
+        task.metadata = task.metadata && typeof task.metadata === "object" ? task.metadata : {};
+        task.metadata.pending_branch = durableRef;
+        task.metadata.staged_sha = String(staged.stagedSha || "");
+        await client.execute({
+          sql: "UPDATE tasks SET metadata = json_set(COALESCE(metadata,'{}'), '$.pending_branch', ?, '$.staged_sha', ?) WHERE id = ?",
+          args: [durableRef, String(staged.stagedSha || ""), taskId],
+        });
         const outcome = {
           outcome: "no-wait",
           waitedMs: 0,
@@ -3956,6 +3987,53 @@ const DAILY_RATE_LIMIT_RE = /X-RateLimit-Remaining[^0-9]{0,5}0(?!\d)|Remaining:\
 const DAILY_RATE_LIMIT_SOURCE_RE = /limit_source[^,}\n]{0,60}daily|free-models-per-day|per[_ -]day|daily\s+(?:reset|limit|quota)/i;
 const RATE_LIMIT_RESET_RE = /X-RateLimit-Reset[^0-9]{0,5}(\d{10,})/i;
 
+// QUEUE-RETRY-ON-FIX-d, 2026-11-26: the EXTERNAL conditions the executor can
+// detect on its own, and the shape each one is reported in. The parent task
+// (docs/BACKLOG.md QUEUE-RETRY-ON-FIX, founder's ask 2026-09-13: "по логике,
+// если произошёл фикс чего-либо, то попытка должна быть автоматически") needs
+// a task parked on such a condition to retry once the condition is fixed. That
+// is two halves: "detect and park" lives here, and "notice it resolved and
+// unblock" is already built in dispatcher.mjs by QUEUE-RETRY-ON-FIX-e
+// (BLOCKED_ON_CHECKS / unblockResolvedConditions). Same names in both places,
+// or a detector parks a task the resolver cannot ever see.
+//
+// /tmp/.qe_token is the GitHub Actions dispatch token queue.sh writes before
+// handing a 'cloud' row to GitHub Actions (queue.sh:137-142 restores it from
+// `gh`; queue.sh:4258-4260 logs "SKIP cloud ... no token in /tmp/.qe_token"
+// when it is gone). It is a FILE, not a clock: nothing about time restores it,
+// so a missing token is reported with paused_until: null - dispatchable again
+// the moment the file is back, which is exactly what dispatcher.mjs tests with
+// existsSync(QE_TOKEN_PATH).
+const QE_TOKEN_PATH = "/tmp/.qe_token";
+
+// A geo-block is a 403 or 451 whose BODY says the refusal is geographic. A
+// bare status code is not evidence: 403/451 is also the honest answer for a bad
+// OAuth scope, a missing repo, a revoked credential and a legal takedown, and
+// parking a task on 'geo_block' for those would freeze the queue on a condition
+// the dispatcher's resolver (api.github.com answering 200 from this runner) can
+// never clear. Both halves must match for the detection to fire.
+const GEO_BLOCK_STATUS_RE = /\b(?:403|451)\b/i;
+const GEO_BLOCK_INDICATOR_RE = /geo[-_ ]?(?:block|restrict|limit|blocked)|country not allowed|not (?:available|accessible|allowed) in your (?:country|region|location)|region(?:al)? restriction|unsupported (?:country|region)|access denied from your (?:country|location)|blocked (?:in|by) (?:your )?(?:country|region)|forbidden in your region|unavailable for legal reasons|is not available in your country/i;
+
+// One hour. A geo-block is a policy, not a quota: it carries no
+// X-RateLimit-Reset and does not lift by itself, so the honest wait is a named
+// bounded retry with a human-visible reason rather than a guessed reset time.
+const GEO_BLOCK_PAUSE_MS = 60 * 60 * 1000;
+
+// QUEUE-RETRY-ON-FIX-d: the task object's blocked_on field - the closed set of
+// external condition names a task's metadata may carry. It is the same set
+// dispatcher.mjs resolves (BLOCKED_ON_CHECKS there covers missing_token,
+// repo_private, geo_block) plus 'rate_limit', the condition the daily-quota
+// path above parks on - a set that differs between the two halves is how a
+// task ends up parked on a name nobody probes for.
+const BLOCKED_ON = Object.freeze({
+  RATE_LIMIT: "rate_limit",
+  MISSING_TOKEN: "missing_token",
+  GEO_BLOCK: "geo_block",
+  REPO_PRIVATE: "repo_private",
+});
+const BLOCKED_ON_VALUES = Object.freeze(Object.values(BLOCKED_ON));
+
 /**
  * Preflight model check: validates each model in PROVIDER_CONFIG by making a
  * lightweight request to the provider's /models endpoint (or a cheap
@@ -4052,6 +4130,101 @@ function detectDailyRateLimit(msgText) {
     dailySource,
     resetMs: resetOk,
     resetIso: resetOk ? new Date(resetOk).toISOString() : null,
+  };
+}
+
+/**
+ * QUEUE-RETRY-ON-FIX-d: pre-execution check for the /tmp/.qe_token file the
+ * cloud dispatch path needs. Returns the parked shape when the file is absent,
+ * and null when the token is there - the same "null means not blocked"
+ * convention detectDailyRateLimit uses, so both detectors can be called the
+ * same way by whoever parks the task.
+ *
+ * paused_until is deliberately null. The token is a file that a human or
+ * queue.sh restores (queue.sh:137-142, `gh auth token`), not a quota that
+ * refills, so there is no honest clock to wait for: the task must become
+ * dispatchable again the moment the file exists, which is precisely what
+ * dispatcher.mjs's missing_token probe tests with existsSync(QE_TOKEN_PATH).
+ *
+ * @param {string} [tokenPath=QE_TOKEN_PATH] - overridable purely for tests
+ * @returns {{blocked: true, blocked_on: string, paused_until: null}|null}
+ */
+function detectMissingToken(tokenPath = QE_TOKEN_PATH) {
+  if (existsSync(tokenPath)) return null;
+  return {
+    blocked: true,
+    blocked_on: BLOCKED_ON.MISSING_TOKEN,
+    paused_until: null,
+  };
+}
+
+/**
+ * QUEUE-RETRY-ON-FIX-d: detects a 403/451 whose body says the refusal is
+ * geographic, and reports it as a bounded one-hour pause. Returns null when
+ * the text carries no geo evidence - INCLUDING a bare 403/451 with no
+ * indicator (see GEO_BLOCK_STATUS_RE / GEO_BLOCK_INDICATOR_RE for why both
+ * halves are required).
+ *
+ * @param {string} msgText - raw (already redacted) provider/API error text
+ * @returns {{blocked: true, blocked_on: string, paused_until: number}|null}
+ */
+function detectGeoBlock(msgText) {
+  const text = String(msgText || "");
+  if (!text) return null;
+  // Both halves or neither: the status without the indicator is some other
+  // 403 (bad scope, missing repo, revoked credential), and the indicator
+  // without the status is prose about geography that no call ever returned.
+  const hasIndicator = GEO_BLOCK_INDICATOR_RE.test(text);
+  if (!hasIndicator) return null;
+  if (!GEO_BLOCK_STATUS_RE.test(text)) return null;
+  return {
+    blocked: true,
+    blocked_on: BLOCKED_ON.GEO_BLOCK,
+    // Brief-specified shape: an epoch-ms timestamp one hour out. The outcome
+    // writer of record stores paused_until as text (the UPDATE at
+    // 'UPDATE tasks SET ... paused_until = ?' takes result.pausedUntil, and
+    // the daily-quota path above hands it dailyLimit.resetIso, an ISO string),
+    // so a caller that persists this value must convert it. detectGeoBlock
+    // returns exactly what the brief names and does not silently reformat -
+    // a reformat here would leave two shapes for one field and no way to see
+    // which one a given call site got.
+    paused_until: Date.now() + GEO_BLOCK_PAUSE_MS,
+  };
+}
+
+/**
+ * QUEUE-RETRY-ON-FIX-d: reads a task's blocked_on condition name, or null when
+ * the row carries none - or carries one outside BLOCKED_ON_VALUES. An unknown
+ * name must read as "not parked", not as a condition the resolver cannot
+ * check: dispatcher.mjs fails closed on an unknown name, so accepting one here
+ * would park a task nobody will ever unblock.
+ *
+ * @param {{metadata?: unknown}} task - a task row (metadata may be a JSON string)
+ * @returns {string|null}
+ */
+function blockedOnOf(task) {
+  const value = parseTaskMetadata(task).blocked_on;
+  return BLOCKED_ON_VALUES.includes(value) ? value : null;
+}
+
+/**
+ * QUEUE-RETRY-ON-FIX-d: the write side of the same field - merges a detector's
+ * result into a task's metadata so the name written into the DB can only ever
+ * be one of BLOCKED_ON_VALUES. Returns the input unchanged (same reference)
+ * when the detection carries no block or an out-of-enum name, so a caller can
+ * merge unconditionally without a null check.
+ *
+ * @param {Record<string, any>} metadata - existing parsed metadata
+ * @param {{blocked?: boolean, blocked_on?: string, paused_until?: number|string|null}} detection
+ * @returns {Record<string, any>}
+ */
+function withBlockedOn(metadata, detection) {
+  if (!detection || detection.blocked !== true) return metadata;
+  if (!BLOCKED_ON_VALUES.includes(detection.blocked_on)) return metadata;
+  return {
+    ...metadata,
+    blocked_on: detection.blocked_on,
+    paused_until: detection.paused_until ?? null,
   };
 }
 
@@ -6562,6 +6735,18 @@ export {
   CAPACITY_RE,
   nextProvider,
   detectDailyRateLimit,
+  // QUEUE-RETRY-ON-FIX-d: the external-condition detectors and the
+  // blocked_on field they write. Exported so the integration pass (and the
+  // tests) can call them instead of re-deriving the shapes - the detector and
+  // its test must not be two copies of a rule.
+  detectMissingToken,
+  detectGeoBlock,
+  blockedOnOf,
+  withBlockedOn,
+  BLOCKED_ON,
+  BLOCKED_ON_VALUES,
+  QE_TOKEN_PATH,
+  GEO_BLOCK_PAUSE_MS,
   runDshOnce,
   parseDshStructuredError,
   resolveVertexBaseURL,
