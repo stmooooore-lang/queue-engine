@@ -44,6 +44,7 @@ import {
   makeSiblingOrderOk,
 } from "./sibling-parser.mjs";
 import { diagnose as diagnoseFailure, isProviderSideText, findProviderSideEntry, buildEscalationPacket } from "./cloud-diagnose.mjs";
+import { installBranchGuard, verifyBranchGuard, allowPushRef, removeBranchGuard, pendingRefFor } from "./branch-guard.mjs";
 
 // Preserve original console and stream write methods for clean internal logging
 const originalConsoleLog = console.log.bind(console);
@@ -1927,12 +1928,37 @@ async function run() {
     preWorkSha = execSync("git rev-parse HEAD", { cwd: WORKDIR, stdio: "pipe" }).toString().trim();
   } catch { preWorkSha = ""; }
 
+  // BRANCH GUARD (2026-11-28, Plexus defect 2): the gate gates the BRANCH.
+  // Before the agent runs, the workdir gets a pre-push hook whose allow list
+  // holds exactly this task's own pending ref - the founder's verdict is the
+  // only thing that ever adds the target ref, and that happens on the
+  // acceptance push below. A mid-run push to main is now refused by git, not
+  // detected afterwards. The install is checksummed and re-verified after the
+  // run, so tampering with the guard is its own violation.
+  // A guard that cannot be installed is not a reason to run unguarded - that is
+  // the whole point of the change - but the failure travels the SAME pipeline as
+  // the other pre-work refusals (branchFailure, declarationGaps), because it is
+  // the same kind of thing: the run never started, and nothing was written.
+  const guardPendingRef = pendingRefFor(taskId);
+  let branchGuard = null;
+  let branchGuardFailure = "";
+  if (guardPendingRef) {
+    try {
+      branchGuard = installBranchGuard(WORKDIR, [guardPendingRef]);
+      console.log(`[${new Date().toISOString()}] branch-guard: installed (pending ref ${guardPendingRef})`);
+    } catch (guardErr) {
+      branchGuardFailure = `BRANCH-GUARD-UNINSTALLED: ${redactSecrets(guardErr.message)}`;
+    }
+  }
+
   const workStart = Date.now();
   const result = branchFailure
     ? { success: false, paused: false, partial: false, message: branchFailure.message, category: "infrastructure" }
     : declarationGaps
       ? { success: false, paused: false, partial: false, message: declarationGaps, category: "task_defect" }
-      : await doWork(task.text, task);
+      : branchGuardFailure
+        ? { success: false, paused: false, partial: false, message: branchGuardFailure, category: "infrastructure" }
+        : await doWork(task.text, task);
   if (result.decomposed) {
     // TIMECEIL-CLOUD, 2026-09-14: real re-decomposition happened instead
     // of a normal pass/fail - the original oversized task is done in the
@@ -1977,7 +2003,7 @@ async function run() {
       result.failureReason = failureCheck.reason; // SUCCESS-CLASSIFIER-b:
       if (failureCheck.status) result.status = failureCheck.status; // SUCCESS-CLASSIFIER-b:
     } else { // SUCCESS-CLASSIFIER-b:
-      const staged = stageTaskArtifacts(task.text, preWorkSha, result.message);
+      const staged = stageTaskArtifacts(task.text, preWorkSha, result.message, branchGuard);
       if (!staged.ok) {
       // COMMIT-VERIFICATION: name the real reason. Until 2026-11-09 every push
       // failure read "Artifact push to origin failed: <the agent's own last
@@ -2928,7 +2954,7 @@ function currentBranchAndHead(dir) {
 //                                  from a FILE artifact, not from the push.
 //   { ok:true, needsGate:true, branch, stagedSha, source } - a local commit
 //                                  exists and must be accepted before pushing.
-function stageTaskArtifacts(taskText, preWorkSha, resultText) {
+function stageTaskArtifacts(taskText, preWorkSha, resultText, branchGuard = null) {
   const declaredNoArtifact = briefDeclaresNoArtifact(taskText);
   if (!declaredNoArtifact && mentionsNoArtifactMarker(taskText)) {
     console.log(`[${new Date().toISOString()}] push: WARNING - brief mentions [NO-ARTIFACT] but does not declare it in the marker block - the escape hatch is NOT armed`);
@@ -2964,6 +2990,16 @@ function stageTaskArtifacts(taskText, preWorkSha, resultText) {
           lastArtifactPushReason = `AGENT-PUSHED-OUTSIDE-MANIFEST: the agent's own commit ${headNow.slice(0, 8)} moved HEAD, but HEAD is detached - there is no branch to accept against, and an unmanifesged commit cannot be gated`;
           console.log(`[${new Date().toISOString()}] stage: FAILED - ${lastArtifactPushReason}`);
           return { ok: false, reason: lastArtifactPushReason, violation: "AGENT-PUSHED-OUTSIDE-MANIFEST", preserve: true, preserveBranch: branchNow };
+        }
+        // BRANCH GUARD: if the hook or its allow list changed during the run,
+        // the guard was tampered with - the same violation class as a push
+        // outside the manifest (preserved, not rolled back, terminal).
+        if (branchGuard && !verifyBranchGuard(WORKDIR, branchGuard.digest,
+            branchGuard.pendingRef ? [branchGuard.pendingRef] : [])) {
+          lastArtifactPushReason = `BRANCH-GUARD-TAMPERED: the pre-push hook or its allow list changed during the run ` +
+            `(hook digest ${branchGuard.digest.slice(0, 12)}); the gate is not evidence anymore`;
+          console.log(`[${new Date().toISOString()}] stage: VIOLATION (preserved for review) - ${lastArtifactPushReason}`);
+          return { ok: false, reason: lastArtifactPushReason, violation: "BRANCH-GUARD-TAMPERED", preserve: true };
         }
         const declared = briefManifest(taskText);
         const added = filesAddedSince(preWorkSha, WORKDIR);
@@ -3030,6 +3066,12 @@ async function pushAcceptedArtifacts(branch, dir) {
     lastArtifactPushReason = "no branch to push: HEAD is detached";
     return false;
   }
+  // BRANCH GUARD: the founder's verdict is what releases the target ref. The
+  // executor adds it to the allow list immediately before its own push - the
+  // run itself never can, and the hook stays in place for the whole task life.
+  try {
+    allowPushRef(dir, `refs/heads/${branch}`);
+  } catch { /* an absent guard means there is nothing to allow - the executor's own push stays unconditional by design */ }
   const pushResult = await pushBranch(branch, dir);
   const landed = commitReachedOrigin(branch, dir);
   if (!landed) {
