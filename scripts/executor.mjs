@@ -43,6 +43,7 @@ import {
   extractParentAndSiblingInfo,
   makeSiblingOrderOk,
 } from "./sibling-parser.mjs";
+import { diagnose as diagnoseFailure, isProviderSideText, findProviderSideEntry, buildEscalationPacket } from "./cloud-diagnose.mjs";
 
 // Preserve original console and stream write methods for clean internal logging
 const originalConsoleLog = console.log.bind(console);
@@ -2253,10 +2254,50 @@ async function run() {
   const retryCount = verdict.retryable ? prevRetryCount + 1 : prevRetryCount;
   const retryBudgetExhausted = verdict.retryable && retryCount >= MAX_TASK_RETRIES;
 
+  // CLOUD-DIAGNOSE (2026-11-28) - the local contour's diagnoster, ported
+  // one-to-one (cloud-diagnose.mjs; source of the mechanism: queue-diagnose.py
+  // and the VERDICT-label block in queue.sh's block_task()). The playbook is
+  // read LIVE from this contour's own docs/, never embedded in code. The
+  // message has already been through redactSecrets() above, so nothing a
+  // secret could look like reaches the playbook lookup or the packet.
+  const diagPlaybookPath = fileURLToPath(new URL("../docs/queue-failure-playbook.md", import.meta.url));
+  const diag = diagnoseFailure({
+    playbookPath: diagPlaybookPath,
+    verdict: verdict.reason,
+    pattern: result.pattern || "",
+    message: result.message || "",
+  });
+  let diagStatusOverride = null;
+  let diagCarryHint = null;
+  // The signature decides provider-side inside diagnose(); the playbook entry
+  // only supplies the wording, and no absence of an entry makes a provider
+  // death terminal for the task.
+  if (diag.providerSide) {
+    // Provider death is not the task's defect: never terminal, never a frozen
+    // sibling chain - the task goes back to the queue with the cause
+    // (founder's defect report, 2026-11-27, Plexus item 5).
+    diagStatusOverride = "ожидает";
+    console.log(`[${new Date().toISOString()}] cloud-diagnose: provider-side death (${diag.entry ? diag.entry.title : "signature only"}) - ` +
+      `task ${taskId} goes back to 'ожидает' with the cause, not terminal`);
+  } else if (diag.matched && diag.entry) {
+    // A task-side class: ONE extra attempt with the playbook's answer in the
+    // hint, bounded once (the same bounded-once rule as the local
+    // DIAG_SOLVE_DIR/DIAG_CARRY_DIR path). Bounded by metadata, not by a
+    // file, so the bound survives a fresh VM checkout. The hint reaches the
+    // next run through metadata.diag_hint and is consumed by doWork.
+    const carriedBefore = Number((parseTaskMetadata(task).diag_carry_count) || 0);
+    if (carriedBefore < 1) diagCarryHint = diag.entry.response;
+    console.log(`[${new Date().toISOString()}] cloud-diagnose: task-side class matched (${diag.entry.title}) - ` +
+      `one bounded attempt with the playbook answer in the hint`);
+  } else {
+    console.log(`[${new Date().toISOString()}] cloud-diagnose: no class matched (verdict=${verdict.reason}) - ` +
+      `the failure gets an escalation packet instead of a silent terminal row`);
+  }
   // The gate decides its own verdict, because a decision made by a human is
   // not an input to classifyFailure(). The mapping lives in gateVerdict() so it
   // can be executed rather than eyeballed (tests/acceptance-gate.mjs, group L).
   const status = gateVerdict(gateOutcome, result)
+    || diagStatusOverride
     || taskVerdictFromResult(result, { verdict, isPermanentBlock, retryBudgetExhausted });
 
   const blockedReason = isPermanentBlock ? (result.blockedReason || result.message || 'permanent founder-fixable blocker') : null;
@@ -2278,6 +2319,10 @@ async function run() {
         failed_at: Math.floor(Date.now() / 1000),
         last_failure_reason: verdict.reason,
         last_failure_category: result.category || null,
+        diag_class: diag.matched ? diag.entry.title : null,
+        diag_source: diag.matched ? diag.source : null,
+        diag_hint: diagCarryHint || null,
+        diag_carry_count: Number((parseTaskMetadata(task).diag_carry_count) || 0) + (diagCarryHint ? 1 : 0),
       }
     : null;
 
@@ -2373,6 +2418,35 @@ async function run() {
     ? `Задача ${taskId} заблокирована: ${result.message}`
     : `Задача ${taskId} ${status}: ${result.message}`;
   await notifyTelegram(task.creator_id, notifyText);
+
+  // CLOUD-DIAGNOSE (2026-11-28): when no playbook class matched, the failure
+  // is written as an escalation packet in this contour's own docs/decisions.d/
+  // - the same path, the same REVIEW line and the same role contract the
+  // local contour uses (docs/roles/expert.md, "Случай 2"). The queue does not
+  // call a role: it records the packet and says where it is; the agent
+  // delivers it to the expert.
+  if (!diag.matched && (status === "провал" || status === "провал_фатальный" || blockedReason)) {
+    try {
+      const packetDir = fileURLToPath(new URL("../docs/decisions.d", import.meta.url));
+      mkdirSync(packetDir, { recursive: true });
+      const packetPath = path.join(packetDir, `${taskId}-escalation-packet.md`);
+      writeFileSync(packetPath, buildEscalationPacket({
+        id: taskId,
+        reason: verdict.reason,
+        where: "облачный исполнитель: после classifyFailure, класс не найден в playbook",
+        brief: task.text,
+        message: result.message,
+        providerSide: Boolean(diag.entry && diag.entry.providerSide),
+      }), "utf8");
+      console.log(`[${new Date().toISOString()}] cloud-diagnose: escalation packet written - ${packetPath}`);
+      await notifyTelegram(task.creator_id,
+        `REVIEW: пакет эскалации записан - ${packetPath}; эксперта зовёт агент, не очередь`);
+    } catch (packetErr) {
+      // A packet that could not be written must not kill the run: the verdict
+      // is already recorded, the packet is the additive part.
+      console.log(`[${new Date().toISOString()}] cloud-diagnose: packet write failed: ${redactSecrets(packetErr.message)}`);
+    }
+  }
 
   // Failure alert for either 'провал' status OR blocked via blocked_reason (separate axis)
   if (status === 'провал' || status === 'провал_фатальный' || blockedReason) {
@@ -5239,6 +5313,18 @@ async function runDshOnce(provider, text, model) {
  * same real mechanism verified tonight in worker/rotation.js.
  */
 async function doWork(text, task) {
+  // CLOUD-DIAGNOSE (2026-11-28): the hint carried by metadata.diag_hint (the
+  // playbook's answer for the class this task failed last time) is spent here,
+  // in the text the model actually receives. One hint is written by the
+  // diagnosis seam; diag_carry_count bounds it, so a task that fails twice on
+  // the same class gets the answer once and not forever.
+  const _diagMeta = parseTaskMetadata(task);
+  const _diagHint = _diagMeta && _diagMeta.diag_hint ? String(_diagMeta.diag_hint) : "";
+  if (_diagHint) {
+    text = `${text}\n\n--- ПОДСКАЗКА ДИАГНОСТА (ответ playbook на класс предыдущего провала, даётся один раз) ---\n${_diagHint}\n`;
+    console.log(`[${new Date().toISOString()}] cloud-diagnose: hint delivered to the attempt ` +
+      `(carry_count=${Number(_diagMeta.diag_carry_count || 0)})`);
+  }
   const isResume = isResumeJob(task, text);
   const isLongCompute = isLongComputeJob(task, text);
   const command = extractCommand(text, task);
