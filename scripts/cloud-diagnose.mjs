@@ -142,6 +142,78 @@ export function diagnose({ playbookPath, verdict = "", pattern = "", message = "
 }
 
 /**
+ * The founder's requirement 2026-11-29, mirrored from the local diagnoser:
+ * if there is NO suitable class for the expert's instruction, the diagnoser
+ * CREATES the class and writes the instruction into it, in its own flow. The
+ * instruction is never invented here: it comes from the expert role's answer
+ * for THIS task (`<brief-stem>.expert.md` next to the brief, or
+ * `docs/decisions.d/<id>-expert.md`). No expert answer -> escalation to the
+ * founder, exactly as before. The entry's TITLE is the label, so the next run
+ * of that class finds it by exact match (normalizeTitle's exact match is the
+ * first lookup path in both contours).
+ *
+ * Returns { created, label, entryPath } — created=false when there is nothing
+ * to write (no expert answer) or the write failed; a failed write never fails
+ * the run, it only loses the lesson.
+ */
+export function teachNewClass({ briefPath, label, response, symptom = "", likely = "", playbookPath }) {
+  let instruction = String(response || "");
+  if (!briefPath) return { created: false, label, entryPath: null, reason: "no brief path" };
+  const instructionFromExpert = (() => {
+    if (instruction) return instruction;
+    const base = briefPath.replace(/\.[^./]+$/, "");
+    const id = base.split("/").pop();
+    const candidates = [base + ".expert.md", null];
+    for (const dir of ["docs/decisions.d", "docs/decisions.d/" + id]) candidates.push(dir + "/" + id + "-expert.md");
+    for (const cand of candidates) {
+      if (!cand) continue;
+      try {
+        const text = fs.readFileSync(cand, "utf8");
+        const m = text.match(/^\s*(?:\*\*)?(?:Instruction|Response)(?:\*\*)?\s*:\s*(.+)$/im);
+        if (m && m[1].trim()) return m[1].trim();
+      } catch { /* next candidate */ }
+    }
+    return "";
+  })();
+  if (!instructionFromExpert) return { created: false, label, entryPath: null, reason: "no expert instruction" };
+  const safeLabel = String(label || "").trim();
+  if (!safeLabel) return { created: false, label, entryPath: null, reason: "no label" };
+  const date = new Date().toISOString().slice(0, 10);
+  const entry = [
+    `### ${safeLabel}`, "",
+    `**Symptom**: ${symptom || safeLabel}`, "",
+    `**Likely cause**: ${likely || "taught by the expert's answer for this task"}`, "",
+    `**Response**: ${instructionFromExpert}`, "",
+    `**First seen**: ${date}`, "",
+  ].join("\n");
+  try {
+    fs.appendFileSync(playbookPath, "\n" + entry + "\n");
+  } catch (e) {
+    return { created: false, label: safeLabel, entryPath: playbookPath, reason: String(e && e.message || e) };
+  }
+  return { created: true, label: safeLabel, entryPath: playbookPath };
+}
+
+/**
+ * The founder's requirement 2026-11-29 (VERDICTS auto-learn): a class the
+ * diagnoser creates must be selectable BY ITS VERDICT LABEL as well, not only
+ * by PATTERN — the flow reads the verdict first, so a taught class the verdict
+ * list cannot name is invisible to the very path that created it. Append-only
+ * file, and a run that cannot write it degrades to PATTERN-only instead of
+ * failing (same degradation rule as the playbook write).
+ */
+export function learnVerdictLabel(verdictsPath, label) {
+  const l = String(label || "").trim();
+  if (!l) return false;
+  try {
+    let have = "";
+    try { have = fs.readFileSync(verdictsPath, "utf8"); } catch { /* first lesson */ }
+    if (!have.split("\n").includes(l)) fs.appendFileSync(verdictsPath, l + "\n");
+    return true;
+  } catch { return false; }
+}
+
+/**
  * Is this text a provider-side death? The signature decides, not the playbook:
  * quota / auth / outage are the provider's state, never the task's defect
  * (founder's defect report 2026-11-27, Plexus item 5). Deliberately a class on
