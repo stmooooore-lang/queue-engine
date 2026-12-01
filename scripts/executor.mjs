@@ -2075,6 +2075,16 @@ async function run() {
               providerSide: false,
             }), "utf8");
             console.log(`[${new Date().toISOString()}] dispatch: head-of-line packet written - ${packetPath}`);
+            // The same leg the diag escalation already has (notifyTelegram to
+            // the founder): a packet nobody is told about is not a packet, it is
+            // a file. The founder asked for the packet, not for a log line.
+            try {
+              await notifyTelegram(task.creator_id,
+                `REVIEW: ряд ${taskId} ждёт человека - пред-проверка падает ${deferCount + 1} раза по одной причине; ` +
+                `пакет: ${packetPath}; ряд не подален, отсрочки продолжаются молча`);
+            } catch (tgErr) {
+              console.log(`[${new Date().toISOString()}] dispatch: notify failed ${redactSecrets(tgErr.message)} - the packet is written, the founder was not told`);
+            }
           } catch (escErr) {
             console.log(`[${new Date().toISOString()}] dispatch: head-of-line packet failed ${redactSecrets(escErr.message)} - the row still waits, only the founder was not told`);
           }
