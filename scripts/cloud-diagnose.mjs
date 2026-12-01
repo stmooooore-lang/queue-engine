@@ -194,24 +194,6 @@ export function teachNewClass({ briefPath, label, response, symptom = "", likely
   return { created: true, label: safeLabel, entryPath: playbookPath };
 }
 
-/**
- * The founder's requirement 2026-11-29 (VERDICTS auto-learn): a class the
- * diagnoser creates must be selectable BY ITS VERDICT LABEL as well, not only
- * by PATTERN — the flow reads the verdict first, so a taught class the verdict
- * list cannot name is invisible to the very path that created it. Append-only
- * file, and a run that cannot write it degrades to PATTERN-only instead of
- * failing (same degradation rule as the playbook write).
- */
-export function learnVerdictLabel(verdictsPath, label) {
-  const l = String(label || "").trim();
-  if (!l) return false;
-  try {
-    let have = "";
-    try { have = fs.readFileSync(verdictsPath, "utf8"); } catch { /* first lesson */ }
-    if (!have.split("\n").includes(l)) fs.appendFileSync(verdictsPath, l + "\n");
-    return true;
-  } catch { return false; }
-}
 
 /**
  * Is this text a provider-side death? The signature decides, not the playbook:

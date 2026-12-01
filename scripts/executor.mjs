@@ -43,7 +43,7 @@ import {
   extractParentAndSiblingInfo,
   makeSiblingOrderOk,
 } from "./sibling-parser.mjs";
-import { diagnose as diagnoseFailure, isProviderSideText, findProviderSideEntry, buildEscalationPacket } from "./cloud-diagnose.mjs";
+import { diagnose as diagnoseFailure, isProviderSideText, findProviderSideEntry, buildEscalationPacket, teachNewClass } from "./cloud-diagnose.mjs";
 import { installBranchGuard, verifyBranchGuard, allowPushRef, removeBranchGuard, pendingRefFor } from "./branch-guard.mjs";
 
 // Preserve original console and stream write methods for clean internal logging
@@ -2396,6 +2396,46 @@ async function run() {
     console.log(`[${new Date().toISOString()}] cloud-diagnose: task-side class matched (${diag.entry.title}) - ` +
       `one bounded attempt with the playbook answer in the hint`);
   } else {
+    // The founder's requirement 2026-11-29, Local-Cloud Parity with the local
+    // diagnoser: when no class matches, the diagnoser CREATES the class in its
+    // own flow - if the expert role has already answered for THIS task. The
+    // instruction is never invented here: teachNewClass reads it from the
+    // expert's verdict file for this task (docs/decisions.d/<taskId>-expert.md,
+    // per docs/roles/expert.md). No expert answer -> nothing is written and the
+    // escalation packet stays exactly as before. A failed lesson never fails
+    // the run: it only loses the lesson.
+    try {
+      const taught = teachNewClass({
+        briefPath: `docs/decisions.d/${taskId}`,
+        label: verdict.reason,
+        response: "",
+        symptom: result.message || verdict.reason,
+        playbookPath: diagPlaybookPath,
+      });
+      if (taught.created) {
+        // Re-read the playbook we just wrote to: the created entry is the
+        // answer this very run needs, and the next run finds it the same way
+        // (title = label, so the label path matches immediately).
+        const again = diagnoseFailure({
+          playbookPath: diagPlaybookPath,
+          verdict: verdict.reason,
+          pattern: "",
+          message: "",
+        });
+        if (again.matched && again.entry) {
+          diag.matched = true;
+          diag.entry = again.entry;
+          diag.source = again.source;
+          const carriedNow = Number((parseTaskMetadata(task).diag_carry_count) || 0);
+          if (carriedNow < 1) diagCarryHint = again.entry.response;
+          console.log(`[${new Date().toISOString()}] cloud-diagnose: NEW CLASS created (${again.entry.title}) from the ` +
+            `expert's answer for task ${taskId} - the next run of this class finds it by label`);
+        }
+      }
+    } catch (e) {
+      console.log(`[${new Date().toISOString()}] cloud-diagnose: teaching failed (${String(e && e.message || e).slice(0, 120)}) - ` +
+        `the escalation packet is unaffected`);
+    }
     console.log(`[${new Date().toISOString()}] cloud-diagnose: no class matched (verdict=${verdict.reason}) - ` +
       `the failure gets an escalation packet instead of a silent terminal row`);
   }
