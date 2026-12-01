@@ -2035,14 +2035,24 @@ async function run() {
         && /^(no artifacts: the work tree is dirty|no artifacts: .*MANIFEST matched no existing file)/i.test(String(staged.reason || ""));
       if (headOfLineClass) {
 
+      // The cause the budget is accounted against (expert follow-up 2026-12-01).
+      const currentHeadOfLineReason = String(staged.preserveReason || staged.reason || "").slice(0, 300);
       let deferCount = 0;
       try {
         try {
           const rows = await client.execute({
-            sql: "SELECT CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) ELSE 0 END AS n FROM tasks WHERE id = ?",
+            sql: "SELECT CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) ELSE 0 END AS n, " +
+                "CASE WHEN json_valid(metadata) THEN COALESCE(json_extract(metadata,'$.head_of_line_defer_reason'),'') ELSE '' END AS r FROM tasks WHERE id = ?",
             args: [taskId],
           });
           deferCount = Number(rows.rows?.[0]?.n ?? 0) || 0;
+          // The expert's follow-up 2026-12-01 on the founder's decision: the
+          // budget is PER CAUSE, not per row. Without this, a row whose budget
+          // was spent by one incident would stay silent forever for a different
+          // one - the same masking this whole change exists to remove. A new
+          // cause starts a new budget, and its own letter at its own third defer.
+          const lastReason = String(rows.rows?.[0]?.r ?? "");
+          if (lastReason && lastReason !== currentHeadOfLineReason) deferCount = 0;
         } catch { deferCount = 0; }
         if (deferCount >= 3) {
           // The founder's decision 2026-11-29 ("так"): a pre-check failure is a
@@ -2054,10 +2064,14 @@ async function run() {
           // SAME cause the founder gets an escalation packet instead of a silent
           // ping-pong - the machine keeps deferring quietly afterwards.
           await client.execute({
-            sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'),'$.head_of_line_defer_count', ? + 1)",
+            // WHERE id = ? is not optional: the earlier version of this branch
+            // (written when the founder's decision was first implemented) had no
+            // predicate, so one deferral would have written EVERY row in the
+            // table. Found while adding the per-cause accounting, fixed with it.
+            sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'),'$.head_of_line_defer_count', ? + 1, '$.head_of_line_defer_reason', ?) WHERE id = ?",
             args: [new Date(Date.now() + 15 * 60 * 1000).toISOString(),
               `HEAD-OF-LINE DEFER (${deferCount + 1}): ${staged.preserveReason || staged.reason || ''} - the cause is a state problem, not a verdict: the row returns and waits, and the founder was asked for a human`.slice(0, 500),
-              deferCount],
+              deferCount, currentHeadOfLineReason, taskId],
           });
           // The packet mechanism is the one this file already uses: a file under
           // docs/decisions.d/ that names the reason and where it stands - the
@@ -2109,7 +2123,7 @@ async function run() {
           return;
         } else {
         await client.execute({
-          sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'), '$.head_of_line_defer_count', COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) + 1) WHERE id = ?",
+          sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'), '$.head_of_line_defer_count', COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) + 1, '$.head_of_line_defer_reason', ?) WHERE id = ?",
           args: [new Date(Date.now() + 15 * 60 * 1000).toISOString(), `HEAD-OF-LINE DEFER (${deferCount + 1}/3): ${staged.reason}`, taskId],
         });
           console.log(`[${new Date().toISOString()}] dispatch: HEAD-OF-LINE defer ${taskId} (${deferCount + 1}/3) by 15 min - ${staged.reason}`);
