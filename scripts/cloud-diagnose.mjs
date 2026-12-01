@@ -178,6 +178,16 @@ export function teachNewClass({ briefPath, label, response, symptom = "", likely
   if (!instructionFromExpert) return { created: false, label, entryPath: null, reason: "no expert instruction" };
   const safeLabel = String(label || "").trim();
   if (!safeLabel) return { created: false, label, entryPath: null, reason: "no label" };
+  // DEDUP (expert pass 4): the only label search in this contour is
+  // findByVerdictLabel's word-boundary test over playbook TITLES, and it takes
+  // the FIRST match. A second entry titled for an existing label would never
+  // be found - a duplicate dressed as a lesson. The no-match flow cannot hit
+  // this (nothing matched the label to begin with), the manual path can, so an
+  // existing class means the playbook's answer is the one a search finds.
+  const existing = (() => { try { return fs.readFileSync(playbookPath, "utf8"); } catch { return ""; } })();
+  if (new RegExp("^### .*\\b" + safeLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "m").test(existing)) {
+    return { created: false, label: safeLabel, entryPath: playbookPath, reason: "class already exists" };
+  }
   const date = new Date().toISOString().slice(0, 10);
   const entry = [
     `### ${safeLabel}`, "",
