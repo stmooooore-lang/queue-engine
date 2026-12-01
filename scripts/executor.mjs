@@ -2044,7 +2044,44 @@ async function run() {
           deferCount = Number(rows.rows?.[0]?.n ?? 0) || 0;
         } catch { deferCount = 0; }
         if (deferCount >= 3) {
-          console.log(`[${new Date().toISOString()}] dispatch: HEAD-OF-LINE budget spent (${deferCount}) for ${taskId} - the normal failure write takes over`);
+          // The founder's decision 2026-11-29 ("так"): a pre-check failure is a
+          // STATE problem, not a verdict - attempts cannot resolve it, so a
+          // terminal failure here would be a false verdict. The row is NOT
+          // failed: it returns to 'ожидает' deferred as before, and once the
+          // cause is resolved (tree clean, sibling landed, brief fixed, the
+          // founder answered) the next pass picks it up. On the Nth defer by the
+          // SAME cause the founder gets an escalation packet instead of a silent
+          // ping-pong - the machine keeps deferring quietly afterwards.
+          await client.execute({
+            sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'),'$.head_of_line_defer_count', ? + 1)",
+            args: [new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+              `HEAD-OF-LINE DEFER (${deferCount + 1}): ${staged.preserveReason || staged.reason || ''} - the cause is a state problem, not a verdict: the row returns and waits, and the founder was asked for a human`.slice(0, 500),
+              deferCount],
+          });
+          // The packet mechanism is the one this file already uses: a file under
+          // docs/decisions.d/ that names the reason and where it stands - the
+          // queue never calls a role, it records and reports (the same shape as
+          // the diag no-match packet below). No new transport is invented.
+          try {
+            const packetDir = fileURLToPath(new URL("../docs/decisions.d", import.meta.url));
+            mkdirSync(packetDir, { recursive: true });
+            const packetPath = path.join(packetDir, `${taskId}-head-of-line-packet.md`);
+            writeFileSync(packetPath, buildEscalationPacket({
+              id: taskId,
+              reason: `HEAD-OF-LINE DEFER: the pre-check failed ${deferCount + 1} times by the same cause - a state problem, not a verdict`,
+              where: "облачный исполнитель: dispatch, отсрочка ряда по пред-проверке",
+              brief: taskText ? String(taskText).slice(0, 2000) : "",
+              message: String(staged.preserveReason || staged.reason || "").slice(0, 600),
+              providerSide: false,
+            }), "utf8");
+            console.log(`[${new Date().toISOString()}] dispatch: head-of-line packet written - ${packetPath}`);
+          } catch (escErr) {
+            console.log(`[${new Date().toISOString()}] dispatch: head-of-line packet failed ${redactSecrets(escErr.message)} - the row still waits, only the founder was not told`);
+          }
+          console.log(`[${new Date().toISOString()}] dispatch: HEAD-OF-LINE ${taskId} deferred ${deferCount + 1} times by the same cause - ` +
+            `the row waits instead of failing, and the founder was asked for a human`);
+          process.exitCode = 0;
+          return;
         } else {
         await client.execute({
           sql: "UPDATE tasks SET status = 'ожидает', paused_until = ?, blocked_reason = ?, metadata = json_set(COALESCE(metadata,'{}'), '$.head_of_line_defer_count', COALESCE(json_extract(metadata,'$.head_of_line_defer_count'),0) + 1) WHERE id = ?",
