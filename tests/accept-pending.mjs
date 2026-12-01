@@ -188,8 +188,8 @@ for (const status of ["ждёт_приёмки", "ждёт_приёмки_про
     taskId: 181, repoPath: dir,
     loadTask: async () => fakeRow("принята"), saveVerdict: async () => { throw new Error("must not close"); },
   });
-  check("T15 a dirty target repo fails with WORKDIR-DIRTY before any git move",
-    result.ok === false && result.exitCode === 3 && /scratch\.txt/.test(result.reason), `${result.code} ${result.reason}`);
+  check("T15 a dirty target repo fails with WORKDIR-DIRTY (its own code 5, not NOT-READY's 3)",
+    result.ok === false && result.exitCode === 5 && /scratch\.txt/.test(result.reason), `${result.code} ${result.reason}`);
   check("T16 ...and the branch was never switched",
     sh("git symbolic-ref --short HEAD", dir) === "main", sh("git symbolic-ref --short HEAD", dir));
 }
@@ -220,8 +220,8 @@ for (const status of ["ждёт_приёмки", "ждёт_приёмки_про
     saveVerdict: async () => { saveCalled += 1; },
     remoteSha: async () => "0".repeat(40),   // the push "succeeded", origin did not move
   });
-  check("T18 an exit-0 push whose ref never moved closes NOTHING",
-    result.ok === false && result.exitCode === 5 && saveCalled === 0, `${result.code} ${result.reason}`);
+  check("T18 an exit-0 push whose ref never moved closes NOTHING (its own code 8)",
+    result.ok === false && result.exitCode === 8 && saveCalled === 0, `${result.code} ${result.reason}`);
 }
 
 // T19: the naming helpers - invalid metadata falls back to the convention.

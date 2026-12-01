@@ -37,8 +37,14 @@ const EXIT_NOT_ACCEPTED = 2;    // the decision has not been made (or was revoke
 // read it as what it is: a live failure one person has to fix once.
 const EXIT_WORKDIR_DIRTY = 5;   // uncommitted work in the target repo
 const EXIT_CONFLICT = 4;        // MERGE-CONFLICT - nothing pushed, see the log
-const EXIT_PUSH_NOT_VERIFIED = 5;
-const EXIT_NOT_READY = 3;         // 'принята' but nothing preserved yet - retry, do not fail
+const EXIT_NOT_READY = 3;       // 'принята' but nothing preserved yet - retry, do not fail
+// Expert follow-up 2026-12-01 on the Plexus 1(v) fix: a shared exit code is the
+// original defect wearing a new number - the workflow's case line then reads the
+// wrong class' text, and a LIVE failure can hide behind another class' wording.
+// PUSH-NOT-VERIFIED was also 5 (the collision the expert found by simulation);
+// it gets its own code so "the push returned 0 but the ref did not move" can
+// never be printed as WORKDIR-DIRTY, and neither hides the other.
+const EXIT_PUSH_NOT_VERIFIED = 8;
 const EXIT_TASK_NOT_FOUND = 6;
 const EXIT_NO_CREDENTIALS = 7;
 
