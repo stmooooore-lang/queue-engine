@@ -28,7 +28,14 @@ concurrency:
 
 jobs:
   merge:
-    runs-on: ubuntu-latest
+    # Plexus 2026-11-29, item 2: on hosted runners this cron drifts 12-13 hours
+    # in practice (observed: an accepted row waits up to a day), and the acceptance
+    # merge is the latency-critical part - the dispatcher may drift, but a row
+    # already accepted should not. The runner is the cloud VM that already hosts
+    # the chat bridge, never the founder's Mac (standing rule). Needs a self-hosted
+    # runner labelled `queue-cloud` there; until it exists the job fails at
+    # reservation - visible, unlike a silently drifted cron.
+    runs-on: [self-hosted, queue-cloud]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
