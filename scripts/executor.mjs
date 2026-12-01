@@ -2034,6 +2034,7 @@ async function run() {
       const headOfLineClass = !staged.preserve
         && /^(no artifacts: the work tree is dirty|no artifacts: .*MANIFEST matched no existing file)/i.test(String(staged.reason || ""));
       if (headOfLineClass) {
+
       let deferCount = 0;
       try {
         try {
@@ -2078,12 +2079,26 @@ async function run() {
             // The same leg the diag escalation already has (notifyTelegram to
             // the founder): a packet nobody is told about is not a packet, it is
             // a file. The founder asked for the packet, not for a log line.
-            try {
-              await notifyTelegram(task.creator_id,
-                `REVIEW: ряд ${taskId} ждёт человека - пред-проверка падает ${deferCount + 1} раза по одной причине; ` +
-                `пакет: ${packetPath}; ряд не подален, отсрочки продолжаются молча`);
-            } catch (tgErr) {
-              console.log(`[${new Date().toISOString()}] dispatch: notify failed ${redactSecrets(tgErr.message)} - the packet is written, the founder was not told`);
+            // ONE-SHOT (expert pass 2, 1a FAIL): the counter grows on every
+            // pass, so an unguarded notify would resend the same REVIEW letter
+            // every ~15 minutes for as long as the cause lasts - the exact
+            // ping-pong this decision was made to stop, while the message
+            // itself claimed the opposite. The letter goes out at the moment
+            // the budget is SPENT (deferCount === 3) and never again; the row
+            // keeps deferring quietly after that, and the packet file is
+            // rewritten cheaply so its reason stays current.
+            if (deferCount === 3) {
+              try {
+                await escalateToFounder(
+                  taskId,
+                  `ряд ждёт человека: пред-проверка падает ${deferCount + 1}-й раз по одной причине (${String(staged.preserveReason || staged.reason || "").slice(0, 160)}); ` +
+                  `пакет: ${packetPath}; ряд НЕ провален - отсрочки продолжаются молча, ряд поднимется сам когда причина снята`,
+                  null,
+                  FOUNDER_CHAT_ID,
+                );
+              } catch (tgErr) {
+                console.log(`[${new Date().toISOString()}] dispatch: notify failed ${redactSecrets(tgErr.message)} - the packet is written, the founder was not told`);
+              }
             }
           } catch (escErr) {
             console.log(`[${new Date().toISOString()}] dispatch: head-of-line packet failed ${redactSecrets(escErr.message)} - the row still waits, only the founder was not told`);
