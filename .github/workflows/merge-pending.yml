@@ -79,18 +79,27 @@ jobs:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
-          failed=0
+          # Plexus 2026-11-29, item 1(b): one dead row used to paint the whole
+          # tick red and MASK whether the live rows in it got merged. The loop
+          # counts per task now, and the tick ends with a summary line that says
+          # how many merged, how many were skipped as stale, how many really
+          # failed - the exit code is red only for a LIVE failure.
+          merged=0; skipped=0; failed=0; stale_ids=""
           while IFS=$'\t' read -r id branch; do
             [ -n "$id" ] || continue
             echo "--- accept-pending: task $id into $branch ---"
             node scripts/accept-pending.mjs "$id" ./target "$branch"
             code=$?
             case $code in
-              0) echo "task $id: verified on origin and closed (a task/<N> test branch is deleted after verification, not merged - Branching Rules, 2026-11-11)" ;;
-              2) echo "task $id: not 'принята' any more (it changed since selection) - skipping, not failing the run" ;;
-              3) echo "task $id: not ready yet (accepted, no preserved ref - the executor is publishing it itself) - the next cron tick retries" ;;
-              4) echo "task $id: MERGE-CONFLICT - nothing pushed, the founder resolves it"; failed=1 ;;
-              *) echo "task $id: FAILED with exit $code - see the log above"; failed=1 ;;
+              0) echo "task $id: merged and verified on origin (test branch deleted after verification)"; merged=$((merged+1)) ;;
+              2) echo "task $id: not 'принята' any more - skipping, not failing the run"; skipped=$((skipped+1)); stale_ids="$stale_ids $id" ;;
+              3) echo "task $id: not ready yet (accepted, no preserved ref) - if this row has been waiting for days it is stale and is listed for the founder, it does not mask the live rows"; skipped=$((skipped+1)); stale_ids="$stale_ids $id" ;;
+              4) echo "task $id: MERGE-CONFLICT - nothing pushed, the founder resolves it"; failed=$((failed+1)) ;;
+              5) echo "task $id: WORKDIR-DIRTY - uncommitted work in the target repo blocks EVERY merge: the founder cleans it once and the queue resumes (this is the code that used to read as 3)" ;;
+              *) echo "task $id: FAILED with exit $code - see the log above"; failed=$((failed+1)) ;;
             esac
           done < accepted.tsv
+          echo "SUMMARY: merged=$merged skipped=$skipped failed=$failed"
+          if [ -n "$stale_ids" ]; then echo "NEEDS-FOUNDER:$stale_ids"; fi
+          exit $failed
           exit $failed

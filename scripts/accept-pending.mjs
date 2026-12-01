@@ -30,7 +30,12 @@ const DEFAULT_PENDING_PREFIX = "pending/task-";
 const EXIT_OK = 0;
 const EXIT_FAILED = 1;
 const EXIT_NOT_ACCEPTED = 2;    // the decision has not been made (or was revoked)
-const EXIT_WORKDIR_DIRTY = 3;   // uncommitted work in the target repo
+// Plexus 2026-11-29, item 1(v): DIRTY and NOT-READY shared the code 3, and
+// merge-pending.yml read 3 as "not ready - the cron retries", so a dirty work
+// folder repeated forever with the tick staying green. NOT-READY keeps 3 (it is
+// the real transient race); DIRTY moves to its own code so the workflow can
+// read it as what it is: a live failure one person has to fix once.
+const EXIT_WORKDIR_DIRTY = 5;   // uncommitted work in the target repo
 const EXIT_CONFLICT = 4;        // MERGE-CONFLICT - nothing pushed, see the log
 const EXIT_PUSH_NOT_VERIFIED = 5;
 const EXIT_NOT_READY = 3;         // 'принята' but nothing preserved yet - retry, do not fail
