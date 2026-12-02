@@ -125,7 +125,11 @@ exit 0
     allow: digestOf(fs.readFileSync(allowPath)),
   });
   fs.writeFileSync(digestPath, stamp, { mode: 0o644 });
-  return { hookPath, allowPath, digestPath, digest: digestOf(stamp), pendingRef: clean[0] || null };
+  // pendingRefs carries the WHOLE installed set, so a post-run verify must
+  // compare against exactly what was installed - passing only the first ref made a
+  // clean two-entry install read as BRANCH-GUARD-TAMPERED (Plexus defect #1
+  // follow-up, found by the expert 2026-12-02).
+  return { hookPath, allowPath, digestPath, digest: digestOf(stamp), pendingRef: clean[0] || null, pendingRefs: clean };
 }
 
 /** The executor's own approval path: add a ref to the list before its push. */

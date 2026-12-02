@@ -3190,8 +3190,15 @@ function stageTaskArtifacts(taskText, preWorkSha, resultText, branchGuard = null
         // BRANCH GUARD: if the hook or its allow list changed during the run,
         // the guard was tampered with - the same violation class as a push
         // outside the manifest (preserved, not rolled back, terminal).
-        if (branchGuard && !verifyBranchGuard(WORKDIR, branchGuard.digest,
-            branchGuard.pendingRef ? [branchGuard.pendingRef] : [])) {
+        // The whole installed set, not just the first ref: since defect #1 the
+        // install carries the pending ref AND its fallback namespace, so a
+        // verify that hands over only the first one reads a clean install as
+        // tampering - which parked legitimate runs in the overdue window without
+        // ever waiting for the founder's verdict.
+        const guardRefs = branchGuard
+          ? (branchGuard.pendingRefs || (branchGuard.pendingRef ? [branchGuard.pendingRef] : []))
+          : [];
+        if (branchGuard && !verifyBranchGuard(WORKDIR, branchGuard.digest, guardRefs)) {
           lastArtifactPushReason = `BRANCH-GUARD-TAMPERED: the pre-push hook or its allow list changed during the run ` +
             `(hook digest ${branchGuard.digest.slice(0, 12)}); the gate is not evidence anymore`;
           console.log(`[${new Date().toISOString()}] stage: VIOLATION (preserved for review) - ${lastArtifactPushReason}`);

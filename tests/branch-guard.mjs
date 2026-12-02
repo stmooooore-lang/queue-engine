@@ -229,6 +229,44 @@ check("G0.2 unsafe refs are refused plainly",
     verifyBranchGuard(work, g6Guard.digest, refs) === true, "");
 }
 
+// --- G7: the executor's OWN verify call must match its own install ------------
+// The defect #1 follow-up the expert found: installBranchGuard gained a second
+// allow entry (the fallback namespace), but the post-run verify call in the
+// executor still handed over only the FIRST ref. verifyBranchGuard compares the
+// list's length, so a clean install read as BRANCH-GUARD-TAMPERED - and the
+// penalty for that is a parked task in the overdue window, never waiting for the
+// founder. The function was right; the call site was not. These checks read the
+// executor's own source, because a copying of the call into the test would test
+// the copy (which is how the previous SQL fix appeared not to take).
+{
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts", "executor.mjs"), "utf8");
+  const callIdx = src.indexOf("verifyBranchGuard(WORKDIR");
+  check("G7.1 the executor's verify call exists", callIdx > 0, "");
+  const call = src.slice(callIdx, callIdx + 260);
+  check("G7.2 ...and it hands over the installed set, not just the first ref",
+    /guardRefs|pendingRefs/.test(call), call.slice(0, 200));
+  // the fallback lives on the line that computes guardRefs, before the call
+  check("G7.3 ...with a fallback for a guard installed by an older shape",
+    /const guardRefs = branchGuard\s*\n?\s*\?/.test(src)
+      && /\(branchGuard\.pendingRef \?/.test(src), "");
+
+  // The install return must carry the whole set, or G7.2 has nothing to read.
+  const refs = pendingAllowRefs(193);
+  const g = installBranchGuard(work, refs);
+  check("G7.4 the install returns the whole set it wrote",
+    Array.isArray(g.pendingRefs) && g.pendingRefs.length === refs.length
+      && g.pendingRefs[0] === pendingRefFor(193), JSON.stringify(g.pendingRefs));
+  check("G7.5 a clean two-entry install verifies TRUE against the whole set",
+    verifyBranchGuard(work, g.digest, g.pendingRefs) === true, "");
+  check("G7.6 ...and a one-entry handover is the bug, not the install: it must FAIL",
+    verifyBranchGuard(work, g.digest, [g.pendingRef]) === false, "");
+  // A genuinely tampered install must still be caught after the fix.
+  const gd = execSync(`git -C "${work}" rev-parse --absolute-git-dir`, { stdio: "pipe" }).toString().trim();
+  fs.appendFileSync(path.join(gd, "queue-branch-guard.allow"), "refs/heads/main\n");
+  check("G7.7 real tampering is still caught (the fix did not blind the gate)",
+    verifyBranchGuard(work, g.digest, g.pendingRefs) === false, "");
+}
+
 removeBranchGuard(work);
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n=== ${pass} passed, ${fail} failed ===`);
