@@ -41,7 +41,7 @@ check("message-only error keeps its text", pushFailureReason("x", msgOnly).inclu
 // secret-scan hook blocks a literal sk-... shape on commit, and it is right to -
 // so the test constructs the same shape it claims to redact.
 const fakeKey = "sk-" + "A".repeat(24);
-const fakePat = "ghp_" + "1".repeat(16);
+const fakePat = "ghp_" + "1".repeat(22); // 22: the redaction pattern needs 20+ chars, a 16-char fake is NOT a real shape
 const leaky = Object.assign(new Error("failed"), {
   stderr: `remote: ${fakeKey} rejected and ${fakePat} denied`,
 });
