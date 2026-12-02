@@ -3302,6 +3302,26 @@ function pendingBranchName(taskId) {
 // remote SHA on success, or null (with lastArtifactPushReason set) on failure -
 // a failed preservation is NOT a reason to fail the task: the row still becomes
 // overdue, and the recorded result says the work is gone.
+// 2026-12-02, defect #1 (Plexus): five plexus-doc runs between 13:27 and 14:02
+// produced local commits and not ONE of them was preserved - "pending push
+// failed on the unique ref too: Command failed: git push origin HEAD:... error:
+// failed to push some refs", with no reason line. The same path had worked four
+// times that very morning, so the cause was never in the code: it was on the
+// remote, and the code was throwing the remote's explanation away.
+//
+// execSync attaches the process's real stderr to `err.stderr` (and err.output),
+// while `err.message` is only "Command failed: <cmd>" plus, at best, the last
+// line. Every branch rejection, permission failure and "cannot store object"
+// that git prints lives in that stderr - so a push reason built from
+// err.message alone is a blind spot: the operator sees "some refs" and has to
+// guess which ref and why. This helper keeps the command text, then appends the
+// masked stderr, always.
+function pushFailureReason(prefix, err) {
+  const raw = err && err.stderr ? String(err.stderr) : (err && err.message ? String(err.message) : String(err));
+  const out = raw.trim();
+  return `${prefix}: ${redactSecrets(out)}`;
+}
+
 async function pushPendingBranch(taskId, dir) {
   const ref = pendingBranchName(taskId);
   // Defence in depth, the same shape as pushBranch: a name built from an id
@@ -3353,12 +3373,12 @@ async function pushPendingBranch(taskId, dir) {
         console.log(`[${new Date().toISOString()}] pending: ${String(uniqueLanded).slice(0, 8)} pushed to origin/${uniqueRef} (the named ref ${ref} was already taken and was NOT overwritten) and verified against the remote ref`);
         return uniqueLanded;
       } catch (retryErr) {
-        lastArtifactPushReason = `pending push failed on the unique ref too: ${redactSecrets(retryErr.message)}`;
+        lastArtifactPushReason = pushFailureReason("pending push failed on the unique ref too", retryErr);
         console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
         return null;
       }
     }
-    lastArtifactPushReason = `pending push failed: ${msg}`;
+    lastArtifactPushReason = pushFailureReason('pending push failed', err);
     console.log(`[${new Date().toISOString()}] pending: FAILED - ${lastArtifactPushReason}`);
     return null;
   }
@@ -6807,6 +6827,7 @@ export {
   parseCancelArgs,
   CANCELLED_STATUS,
   pushTaskArtifacts,
+  pushFailureReason,
   stageTaskArtifacts,
   pushAcceptedArtifacts,
   briefManifest,
