@@ -18,6 +18,8 @@
 // row closed at the same time: the row is closed only after the push is verified
 // against origin.
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
 import { createClient } from "@libsql/client";
 
@@ -370,6 +372,25 @@ async function main(argv) {
 }
 
 // Only run as a program, never on import - tests import the functions above.
-if (process.argv[1] && import.meta.url === `file://${process.argv[1]}`) {
+//
+// The old guard compared import.meta.url (a URL, so a path with spaces sits in
+// it percent-encoded) against a raw `file://${process.argv[1]}` string. Two real
+// consequences, both silent because the fall-through is exit code 0:
+//   1. the workflow calls `node scripts/accept-pending.mjs` with a RELATIVE argv[1]
+//      - that never equals an absolute URL either;
+//   2. our own workspace path contains spaces (".../my work/...") - even an
+//      absolute argv[1] never matches its percent-encoded URL.
+// So the script ran nowhere and the workflow's `case 0` printed "merged and
+// verified" for a merge that never happened - the acceptance merge was dead
+// while every tick stayed green. Found while diagnosing Plexus's 20 failed
+// step-7 runs (2026-12-01). Compare resolved paths, not strings.
+const invokedDirectly = (() => {
+  const a = process.argv[1];
+  if (!a) return false;
+  try {
+    return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(a);
+  } catch { return false; }
+})();
+if (invokedDirectly) {
   main(process.argv.slice(2)).then((code) => process.exit(code));
 }
