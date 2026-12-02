@@ -43,6 +43,25 @@ export function isSafeRef(ref) {
     && !ref.includes("..");
 }
 
+// 2026-12-02, defect #1 (Plexus): an allow entry may end in "*" - a prefix
+// match for the executor's OWN pending namespace. Exact matching was safe for
+// the founder's target branch but made the B3 fallback ref (the unique
+// `pending/task-<id>-<sha>` from incident 193-202) unpushable by the executor
+// itself, which is how five runs lost their artifacts. A prefix entry is still
+// written by the executor at install time, never by the run - the gate stays the
+// founder's decision; the preservation namespace stays the executor's.
+function isPrefixEntry(ref) {
+  return typeof ref === "string" && ref.endsWith("*");
+}
+
+export function refAllowed(remoteRef, list) {
+  for (const entry of list) {
+    if (entry === remoteRef) return true;
+    if (isPrefixEntry(entry) && remoteRef.startsWith(entry.slice(0, -1))) return true;
+  }
+  return false;
+}
+
 function gitDir(dir) {
   return execSync("git rev-parse --absolute-git-dir", { cwd: dir, stdio: "pipe" }).toString().trim();
 }
@@ -70,7 +89,23 @@ list="$(git rev-parse --absolute-git-dir)/${ALLOW_NAME}"
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -n "$remote_ref" ] || continue
+  # an entry ending in "*" is a namespace prefix, the executor's own pending
+  # fallback (defect #1, 2026-12-02); every other entry stays exact-matched.
   if grep -Fxq "$remote_ref" "$list" 2>/dev/null; then
+    continue
+  fi
+  _ok=0
+  while IFS= read -r _entry; do
+    case "$_entry" in
+      *\*)
+        _p=$(printf '%s' "$_entry" | sed 's/\*$//')
+        case "$remote_ref" in
+          "$_p"*) _ok=1 ;;
+        esac
+        ;;
+    esac
+  done < "$list"
+  if [ "$_ok" = 1 ]; then
     continue
   fi
   echo "queue-branch-guard: push to $remote_ref refused - the branch gate is the founder's decision, not the run's"
@@ -79,7 +114,9 @@ done
 [ "$status" -eq 0 ] || exit 1
 exit 0
 `;
-  const clean = allowRefs.filter(isSafeRef);
+  // A trailing "*" marks a namespace prefix (defect #1 fix, 2026-12-02);
+  // everything else must be an exact, fully-formed ref.
+  const clean = allowRefs.filter((r) => isSafeRef(r) || isPrefixEntry(r));
   fs.mkdirSync(path.join(gd, "hooks"), { recursive: true });
   fs.writeFileSync(hookPath, hookBody, { mode: 0o755 });
   fs.writeFileSync(allowPath, clean.length ? clean.join("\n") + "\n" : "", { mode: 0o644 });
@@ -124,7 +161,9 @@ export function verifyBranchGuard(dir, digest, allowedRefs = []) {
     if (digestOf(fs.readFileSync(hookPath, "utf8")) !== want.hook) return false;
     // The allow list must be byte-identical too: the executor alone extends it.
     const allowNow = fs.readFileSync(allowPath, "utf8");
-    const expected = allowedRefs.filter(isSafeRef);
+    // The same predicate the install used (exact refs plus prefix entries),
+    // or a prefix entry written by the executor reads as tampering.
+    const expected = allowedRefs.filter((r) => isSafeRef(r) || isPrefixEntry(r));
     const have = allowNow.split("\n").filter(Boolean);
     if (have.length !== expected.length || expected.some((r) => !have.includes(r))) return false;
     if (digestOf(allowNow) !== want.allow) return false;
@@ -156,4 +195,17 @@ export function removeBranchGuard(dir) {
 export function pendingRefFor(taskId) {
   const safe = String(taskId).replace(/[^A-Za-z0-9_-]/g, "");
   return isSafeRef(`refs/heads/pending/task-${safe}`) ? `refs/heads/pending/task-${safe}` : null;
+}
+
+// The refs this task may lawfully push: its own pending ref, plus the unique
+// fallback namespace the executor itself writes when that ref is already taken
+// (B3, incident 193-202). Before 2026-12-02 the fallback was NOT here, so the
+// executor's own preservation push was refused by the executor's own hook -
+// Plexus defect #1: five runs between 13:27 and 14:02 lost their artifacts that
+// way, after the same path had worked four times that morning (the four had a
+// free ref, the five had an occupied one).
+export function pendingAllowRefs(taskId) {
+  const safe = String(taskId).replace(/[^A-Za-z0-9_-]/g, "");
+  if (!isSafeRef(`refs/heads/pending/task-${safe}`)) return [];
+  return [`refs/heads/pending/task-${safe}`, `refs/heads/pending/task-${safe}-*`];
 }

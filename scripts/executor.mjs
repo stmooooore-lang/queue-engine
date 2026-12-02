@@ -44,7 +44,7 @@ import {
   makeSiblingOrderOk,
 } from "./sibling-parser.mjs";
 import { diagnose as diagnoseFailure, isProviderSideText, findProviderSideEntry, buildEscalationPacket, teachNewClass } from "./cloud-diagnose.mjs";
-import { installBranchGuard, verifyBranchGuard, allowPushRef, removeBranchGuard, pendingRefFor } from "./branch-guard.mjs";
+import { installBranchGuard, verifyBranchGuard, allowPushRef, removeBranchGuard, pendingRefFor, pendingAllowRefs } from "./branch-guard.mjs";
 
 // Preserve original console and stream write methods for clean internal logging
 const originalConsoleLog = console.log.bind(console);
@@ -1944,8 +1944,8 @@ async function run() {
   let branchGuardFailure = "";
   if (guardPendingRef) {
     try {
-      branchGuard = installBranchGuard(WORKDIR, [guardPendingRef]);
-      console.log(`[${new Date().toISOString()}] branch-guard: installed (pending ref ${guardPendingRef})`);
+      branchGuard = installBranchGuard(WORKDIR, pendingAllowRefs(taskId));
+      console.log(`[${new Date().toISOString()}] branch-guard: installed (pending refs ${pendingAllowRefs(taskId).join(", ")})`);
     } catch (guardErr) {
       branchGuardFailure = `BRANCH-GUARD-UNINSTALLED: ${redactSecrets(guardErr.message)}`;
     }

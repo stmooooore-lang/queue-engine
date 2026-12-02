@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   installBranchGuard,
+  pendingAllowRefs,
   allowPushRef,
   verifyBranchGuard,
   removeBranchGuard,
@@ -58,6 +59,7 @@ check("G0.2 unsafe refs are refused plainly",
 // --- G1: a mid-run push to main is refused by git ----------------------------
 {
   const guard = installBranchGuard(work, [PENDING]);
+  globalThis.branchGuardDigest = guard.digest;
   fs.writeFileSync(path.join(work, "seed.txt"), "seed+agent\n");
   execSync(`git -C "${work}" add -A && git -C "${work}" commit -q -m "agent work"`, { stdio: "pipe" });
   let refused = false;
@@ -151,6 +153,80 @@ check("G0.2 unsafe refs are refused plainly",
   check("G5.6 the post-run verify reads no variable outside its own scope",
     src.indexOf("verifyBranchGuard(WORKDIR, branchGuard.digest") > src.indexOf("function stageTaskArtifacts")
       && !/guardPendingRef\]?\.filter/.test(src), "");
+}
+
+// --- G6: defect #1 (Plexus, 2026-12-02) --------------------------------------
+// Five runs between 13:27 and 14:02 lost their artifacts: their pending ref was
+// already occupied on origin (a retried pass, or a November preservation), so
+// the named push was non-fast-forward, the executor's own B3 fallback pushed
+// `pending/task-<id>-<sha>` - and the executor's OWN pre-push hook refused it,
+// because the allow list held only the plain ref. The morning's four good runs
+// had a free ref and never reached the fallback, which is why it looked like a
+// "regression between 12:00 and 13:27" rather than a hole in the construction.
+{
+  const TASK = 192;
+  const refs = pendingAllowRefs(TASK);
+  check("G6.0 the executor installs the plain ref AND its fallback namespace",
+    refs.length === 2 && refs[0] === pendingRefFor(TASK) && refs[1].endsWith("-*"), refs.join(", "));
+  // G4.3 above deleted the hook to prove the tamper check; re-install here,
+  // exactly as the executor's own site does now.
+  const g6Guard = installBranchGuard(work, refs);
+
+  // Simulate the occupied ref: an old commit already sitting on origin's
+  // pending/task-192 (exactly Plexus's d912713 from 14 November).
+  execSync(`git -C "${work}" checkout -q -b occupy`, { stdio: "pipe" });
+  fs.writeFileSync(path.join(work, "occupy.txt"), "old\n");
+  execSync(`git -C "${work}" add -A && git -C "${work}" commit -q -m occupy`, { stdio: "pipe" });
+  execSync(`git -C "${work}" push origin HEAD:refs/heads/pending/task-192`, { stdio: "pipe" });
+  execSync(`git -C "${work}" checkout -q main`, { stdio: "pipe" });
+
+  fs.writeFileSync(path.join(work, "seed.txt"), "the new artifact\n");
+  execSync(`git -C "${work}" add -A && git -C "${work}" commit -q -m "the real work"`, { stdio: "pipe" });
+
+  let namedFailed = false;
+  let namedMsg = "";
+  try {
+    execSync(`git -C "${work}" push origin HEAD:refs/heads/pending/task-192`, { stdio: "pipe" });
+  } catch (err) {
+    namedFailed = true;
+    namedMsg = `${String(err.stdout)}\n${String(err.stderr)}`;
+  }
+  check("G6.1 the named push is refused while the ref is occupied (the trigger)",
+    namedFailed, namedMsg.slice(0, 120));
+
+  const sha = execSync(`git -C "${work}" rev-parse --short HEAD`, { stdio: "pipe" }).toString().trim();
+  const fallback = `refs/heads/pending/task-192-${sha}`;
+  let fallbackLanded = "";
+  let fallbackRefused = "";
+  try {
+    fallbackLanded = execSync(`git -C "${work}" push origin HEAD:${fallback}`, { stdio: "pipe" }).toString();
+  } catch (err) {
+    fallbackRefused = `${String(err.stdout)}\n${String(err.stderr)}`;
+  }
+  check("G6.2 THE FIX: the executor's own fallback ref now pushes (was refused before)",
+    !fallbackRefused, fallbackRefused.slice(0, 200));
+  check("G6.3 ...and the artifact really landed on origin",
+    execSync(`git -C "${origin}" rev-parse ${fallback}`, { stdio: "pipe" }).toString().trim()
+      === execSync(`git -C "${work}" rev-parse HEAD`, { stdio: "pipe" }).toString().trim(), "");
+
+  // The gate itself must NOT be loosened by the fix.
+  let mainStill = false;
+  let mainSeen = "";
+  try { execSync(`git -C "${work}" push origin HEAD:refs/heads/main`, { stdio: "pipe" }); mainSeen = "PUSH SUCCEEDED - the gate is loosened"; }
+  catch (err) {
+    mainSeen = `${String(err.stdout)}\n${String(err.stderr)}`.slice(0, 300);
+    mainStill = /refused/.test(`${String(err.stdout)}\n${String(err.stderr)}`);
+  }
+  check("G6.4 main is still refused by git itself (the gate is not loosened)",
+    mainStill === true, mainSeen);
+  let cursorStill = false;
+  try { execSync(`git -C "${work}" push origin HEAD:refs/heads/cursor-build`, { stdio: "pipe" }); }
+  catch (err) { cursorStill = /refused/.test(`${String(err.stdout)}\n${String(err.stderr)}`); }
+  check("G6.5 cursor-build is still refused too", cursorStill === true, "");
+  check("G6.6 an unrelated pending task's ref is still refused",
+    (() => { try { execSync(`git -C "${work}" push origin HEAD:refs/heads/pending/task-9999-abc`, { stdio: "pipe" }); return false; } catch { return true; } })(), "");
+  check("G6.7 the install still verifies against the refs it installed",
+    verifyBranchGuard(work, g6Guard.digest, refs) === true, "");
 }
 
 removeBranchGuard(work);
